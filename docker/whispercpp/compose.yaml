@@ -1,0 +1,33 @@
+services:
+  whispercpp:
+    build:
+      context: .
+    platform: linux/amd64
+    user: "65532:65532"
+    init: true
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - whispercpp-models:/models
+    networks:
+      - whispercpp-private
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10m
+
+volumes:
+  whispercpp-models:
+
+networks:
+  whispercpp-private:
+    driver: bridge
