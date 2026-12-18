@@ -29,29 +29,27 @@ type UploadStore interface {
 	SavePart(context.Context, int64, domain.UploadPart) (domain.UploadPart, error)
 	ListParts(context.Context, int64, int64) ([]domain.UploadPart, error)
 	CompleteUpload(context.Context, int64, int64, string, time.Time) (domain.CompletionResult, error)
-	RecordAssembly(context.Context, domain.CompletionResult, ports.AudioArtifact) error
+	RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) error
 	ExpireUploads(context.Context, time.Time) ([]domain.UploadSession, error)
 }
 
 type UploadService struct {
-	store         UploadStore
-	storage       ports.AudioStorage
-	maxFileSize   int64
-	partSize      int64
-	ttl           time.Duration
-	now           func() time.Time
-	assemblyQueue chan domain.CompletionResult
+	store       UploadStore
+	storage     ports.AudioStorage
+	maxFileSize int64
+	partSize    int64
+	ttl         time.Duration
+	now         func() time.Time
 }
 
 func NewUploadService(store UploadStore, storage ports.AudioStorage, maxFileSize, partSize int64, ttl time.Duration, options ...UploadOption) *UploadService {
 	service := &UploadService{
-		store:         store,
-		storage:       storage,
-		maxFileSize:   maxFileSize,
-		partSize:      partSize,
-		ttl:           ttl,
-		now:           time.Now,
-		assemblyQueue: make(chan domain.CompletionResult, 128),
+		store:       store,
+		storage:     storage,
+		maxFileSize: maxFileSize,
+		partSize:    partSize,
+		ttl:         ttl,
+		now:         time.Now,
 	}
 	for _, option := range options {
 		option(service)

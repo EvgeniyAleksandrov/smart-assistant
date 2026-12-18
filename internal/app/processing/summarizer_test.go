@@ -31,7 +31,7 @@ func TestSummarizerAttemptTimeoutAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSummarizer() error = %v", err)
 	}
-	if _, err := summarizer.Summarize(context.Background(), 31, "aaaa"); !errors.Is(err, context.DeadlineExceeded) {
+	if _, err := summarizer.Summarize(context.Background(), summaryJob(), "aaaa"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Summarize() error = %v, want DeadlineExceeded", err)
 	}
 	if llm.Calls() != 2 {
@@ -48,7 +48,7 @@ func TestSummarizerAttemptTimeoutAndResume(t *testing.T) {
 		t.Errorf("summary part save context: inherited cancel=%v missing deadline=%v", store.saveInheritedCancel, store.saveMissingDeadline)
 	}
 
-	summary, err := summarizer.Summarize(context.Background(), 31, "aaaa")
+	summary, err := summarizer.Summarize(context.Background(), summaryJob(), "aaaa")
 	if err != nil {
 		t.Fatalf("resumed Summarize() error = %v", err)
 	}
@@ -62,12 +62,13 @@ func TestSummarizerAttemptTimeoutAndResume(t *testing.T) {
 	if len(parts) != 2 || parts[0].Text != "ready" || parts[1].Text != "recovered" {
 		t.Errorf("resumed map parts = %+v", parts)
 	}
-	if _, err := summarizer.Summarize(context.Background(), 31, "aaaa"); err != nil {
+	if _, err := summarizer.Summarize(context.Background(), summaryJob(), "aaaa"); err != nil {
 		t.Fatalf("repeated Summarize() error = %v", err)
 	}
 	if llm.Calls() != 4 {
 		t.Errorf("completed summarization repeated LLM calls: %d", llm.Calls())
 	}
+	assertClaimIDs(t, store.savedClaims, "summary-claim")
 }
 
 func TestSummarizerSavesPartAndStopsAtCancellationBoundary(t *testing.T) {
@@ -78,7 +79,7 @@ func TestSummarizerSavesPartAndStopsAtCancellationBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSummarizer() error = %v", err)
 	}
-	if _, err := summarizer.Summarize(ctx, 31, "aa"); !errors.Is(err, context.Canceled) {
+	if _, err := summarizer.Summarize(ctx, summaryJob(), "aa"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Summarize() error = %v, want Canceled", err)
 	}
 	if llm.calls != 1 {
@@ -103,13 +104,18 @@ func TestSummarizerSavesPartAndStopsAtCancellationBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSummarizer() error = %v", err)
 	}
-	summary, err := recovery.Summarize(context.Background(), 31, "aa")
+	summary, err := recovery.Summarize(context.Background(), summaryJob(), "aa")
 	if err != nil {
 		t.Fatalf("resumed Summarize() error = %v", err)
 	}
 	if summary.Text != "final" || recoveryLLM.Calls() != 2 {
 		t.Errorf("resumed summary = %+v, recovery calls = %d, want final and 2", summary, recoveryLLM.Calls())
 	}
+}
+
+func summaryJob() domain.ProcessingJob {
+	claimID := "summary-claim"
+	return domain.ProcessingJob{ID: 31, ClaimID: &claimID}
 }
 
 type summaryPartKey struct {
@@ -119,6 +125,7 @@ type summaryPartKey struct {
 
 type fakeSummaryStore struct {
 	parts               map[summaryPartKey]domain.SummaryPart
+	savedClaims         []domain.ProcessingJob
 	saveInheritedCancel bool
 	saveMissingDeadline bool
 	onSave              func()
@@ -135,7 +142,8 @@ func (s *fakeSummaryStore) SummaryParts(_ context.Context, _ int64, round int) (
 	return parts, nil
 }
 
-func (s *fakeSummaryStore) SaveSummaryPart(ctx context.Context, part domain.SummaryPart) error {
+func (s *fakeSummaryStore) SaveSummaryPart(ctx context.Context, job domain.ProcessingJob, part domain.SummaryPart) error {
+	s.savedClaims = append(s.savedClaims, job)
 	if s.onSave != nil {
 		s.onSave()
 	}
@@ -173,7 +181,7 @@ func TestSummarizerReleasesProviderSlotBeforeSaving(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := summarizer.Summarize(context.Background(), 31, "aa"); err != nil {
+	if _, err := summarizer.Summarize(context.Background(), summaryJob(), "aa"); err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
 	if llm.Calls() != 3 || acquires != 3 {

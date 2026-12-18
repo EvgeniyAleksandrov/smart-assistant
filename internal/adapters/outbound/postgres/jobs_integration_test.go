@@ -128,13 +128,17 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 	if claimed.job.ID != jobID || unavailable != 1 {
 		t.Fatalf("concurrent claims: claimed=%+v unavailable=%d", claimed, unavailable)
 	}
+	if claimed.job.ClaimID == nil || *claimed.job.ClaimID == "" {
+		t.Fatalf("claim ID = %v, want generated UUID", claimed.job.ClaimID)
+	}
+	firstClaimID := *claimed.job.ClaimID
 	if claimed.job.TransientFailures != 2 {
 		t.Errorf("claim changed consecutive failures to %d, want 2", claimed.job.TransientFailures)
 	}
 
 	initialExpiry := now.Add(time.Minute)
 	now = now.Add(30 * time.Second)
-	renewed, err := first.Heartbeat(ctx, jobID, claimed.worker)
+	renewed, err := first.Heartbeat(ctx, claimed.job)
 	if err != nil {
 		t.Fatalf("Heartbeat() error = %v", err)
 	}
@@ -146,32 +150,69 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 		t.Errorf("Claim() before renewed expiry error = %v, want ErrJobUnavailable", err)
 	}
 	now = renewed.LeaseExpiresAt.Add(time.Second)
-	reclaimed, err := second.Claim(ctx, "other-worker")
+	reclaimed, err := second.Claim(ctx, claimed.worker)
 	if err != nil {
 		t.Fatalf("reclaim Claim() error = %v", err)
 	}
-	if reclaimed.ID != jobID || reclaimed.Attempt != 2 || reclaimed.LockedBy == nil || *reclaimed.LockedBy != "other-worker" {
+	if reclaimed.ID != jobID || reclaimed.Attempt != 2 || reclaimed.LockedBy == nil || *reclaimed.LockedBy != claimed.worker {
 		t.Errorf("reclaimed job = %+v", reclaimed)
+	}
+	if reclaimed.ClaimID == nil || *reclaimed.ClaimID == firstClaimID {
+		t.Errorf("reclaimed claim ID = %v, want different from %q", reclaimed.ClaimID, firstClaimID)
 	}
 	if reclaimed.TransientFailures != 2 {
 		t.Errorf("reclaim changed consecutive failures to %d, want 2", reclaimed.TransientFailures)
+	}
+	secondClaimID := *reclaimed.ClaimID
+	currentLease := *reclaimed.LeaseExpiresAt
+	if _, err := first.Heartbeat(ctx, claimed.job); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale Heartbeat() error = %v, want ErrJobUnavailable", err)
+	}
+	staleReason := "stale"
+	if err := first.Release(ctx, claimed.job, domain.JobWaiting, claimed.job.Stage, nil, &staleReason, nil); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale Release() error = %v, want ErrJobUnavailable", err)
+	}
+	if err := first.Finish(ctx, claimed.job, domain.JobCompleted, domain.StageCompleted, nil, nil); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale Finish() error = %v, want ErrJobUnavailable", err)
+	}
+	if err := store.SaveNormalized(ctx, claimed.job, ports.AudioArtifact{Path: "/audio/stale-normalized.wav", Size: 4}, ports.MediaInfo{}); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale SaveNormalized() error = %v, want ErrJobUnavailable", err)
+	}
+	var normalizedCount int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM audio_assets WHERE meeting_id = $1 AND kind = 'normalized'", meetingID).Scan(&normalizedCount); err != nil {
+		t.Fatalf("query stale normalized asset: %v", err)
+	}
+	if normalizedCount != 0 {
+		t.Errorf("stale normalized assets = %d, want 0", normalizedCount)
+	}
+	var staleStatus domain.JobStatus
+	var storedClaimID string
+	var storedLease time.Time
+	if err := pool.QueryRow(ctx,
+		"SELECT status, claim_id::text, lease_expires_at FROM processing_jobs WHERE id = $1",
+		jobID,
+	).Scan(&staleStatus, &storedClaimID, &storedLease); err != nil {
+		t.Fatalf("query current claim after stale operations: %v", err)
+	}
+	if staleStatus != domain.JobRunning || storedClaimID != secondClaimID || !storedLease.Equal(currentLease) {
+		t.Errorf("stale operations changed current claim: status=%s claim_id=%q lease=%s", staleStatus, storedClaimID, storedLease)
 	}
 	nextAttempt := now.Add(time.Hour)
 	reason := "transient"
 	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET reason = 'stale terminal reason' WHERE id = $1", jobID); err != nil {
 		t.Fatalf("seed stale waiting reason: %v", err)
 	}
-	if err := second.Release(ctx, reclaimed, "other-worker", domain.JobWaiting, reclaimed.Stage, &nextAttempt, &reason, nil); err != nil {
+	if err := second.Release(ctx, reclaimed, domain.JobWaiting, reclaimed.Stage, &nextAttempt, &reason, nil); err != nil {
 		t.Fatalf("Release() error = %v", err)
 	}
 	var status domain.JobStatus
-	var lockedBy *string
+	var claimID, lockedBy *string
 	var storedReason *string
-	if err := pool.QueryRow(ctx, "SELECT status, locked_by, transient_failures, reason FROM processing_jobs WHERE id = $1", jobID).Scan(&status, &lockedBy, &transientFailures, &storedReason); err != nil {
+	if err := pool.QueryRow(ctx, "SELECT status, claim_id, locked_by, transient_failures, reason FROM processing_jobs WHERE id = $1", jobID).Scan(&status, &claimID, &lockedBy, &transientFailures, &storedReason); err != nil {
 		t.Fatalf("query released job: %v", err)
 	}
-	if status != domain.JobWaiting || lockedBy != nil {
-		t.Errorf("waiting job retains lease: status=%s locked_by=%v", status, lockedBy)
+	if status != domain.JobWaiting || claimID != nil || lockedBy != nil {
+		t.Errorf("waiting job retains lease: status=%s claim_id=%v locked_by=%v", status, claimID, lockedBy)
 	}
 	if storedReason != nil {
 		t.Errorf("waiting reason = %q, want NULL", *storedReason)
@@ -188,7 +229,7 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET reason = 'stale terminal reason' WHERE id = $1", jobID); err != nil {
 		t.Fatalf("seed stale queued reason: %v", err)
 	}
-	if err := second.Release(ctx, reclaimed, "other-worker", domain.JobQueued, reclaimed.Stage, nil, nil, nil); err != nil {
+	if err := second.Release(ctx, reclaimed, domain.JobQueued, reclaimed.Stage, nil, nil, nil); err != nil {
 		t.Fatalf("release to same-stage queue: %v", err)
 	}
 	if err := pool.QueryRow(ctx, "SELECT transient_failures, reason FROM processing_jobs WHERE id = $1", jobID).Scan(&transientFailures, &storedReason); err != nil {
@@ -204,10 +245,10 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claim queued job: %v", err)
 	}
-	if err := store.SaveNormalized(ctx, jobID, ports.AudioArtifact{Path: "/audio/normalized.wav", Size: 4}, ports.MediaInfo{}); err != nil {
+	if err := store.SaveNormalized(ctx, reclaimed, ports.AudioArtifact{Path: "/audio/normalized.wav", Size: 4}, ports.MediaInfo{}); err != nil {
 		t.Fatalf("SaveNormalized() error = %v", err)
 	}
-	if err := second.Release(ctx, reclaimed, "other-worker", domain.JobQueued, domain.StageTranscribing, nil, nil, nil); err != nil {
+	if err := second.Release(ctx, reclaimed, domain.JobQueued, domain.StageTranscribing, nil, nil, nil); err != nil {
 		t.Fatalf("release normalized job: %v", err)
 	}
 	var stage domain.JobStage
@@ -221,13 +262,20 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("claim normalized job: %v", err)
 	}
+	var normalizedPath string
+	if err := pool.QueryRow(ctx, "SELECT path FROM audio_assets WHERE meeting_id = $1 AND kind = 'normalized'", meetingID).Scan(&normalizedPath); err != nil {
+		t.Fatalf("query normalized checkpoint after reclaim: %v", err)
+	}
+	if normalizedPath != "/audio/normalized.wav" {
+		t.Errorf("normalized checkpoint path = %q", normalizedPath)
+	}
 	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET transient_failures = 2 WHERE id = $1", jobID); err != nil {
 		t.Fatalf("seed failures before transcription: %v", err)
 	}
-	if err := store.SaveTranscription(ctx, jobID, domain.Transcription{MeetingID: meetingID, Text: "text"}); err != nil {
+	if err := store.SaveTranscription(ctx, reclaimed, domain.Transcription{MeetingID: meetingID, Text: "text"}); err != nil {
 		t.Fatalf("SaveTranscription() error = %v", err)
 	}
-	if err := second.Release(ctx, reclaimed, "other-worker", domain.JobQueued, domain.StageSummarizing, nil, nil, nil); err != nil {
+	if err := second.Release(ctx, reclaimed, domain.JobQueued, domain.StageSummarizing, nil, nil, nil); err != nil {
 		t.Fatalf("release transcribed job: %v", err)
 	}
 	if err := pool.QueryRow(ctx, "SELECT transient_failures FROM processing_jobs WHERE id = $1", jobID).Scan(&transientFailures); err != nil {
@@ -243,8 +291,18 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET transient_failures = 2, reason_code = 'stale', reason = 'stale reason' WHERE id = $1", jobID); err != nil {
 		t.Fatalf("seed failures before summary: %v", err)
 	}
-	if err := store.SaveSummary(ctx, jobID, domain.Summary{MeetingID: meetingID, Text: "summary"}); err != nil {
+	if err := store.SaveSummary(ctx, reclaimed, domain.Summary{MeetingID: meetingID, Text: "summary"}); err != nil {
 		t.Fatalf("SaveSummary() error = %v", err)
+	}
+	if err := store.SaveSummary(ctx, claimed.job, domain.Summary{MeetingID: meetingID, Text: "stale summary"}); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale SaveSummary() error = %v, want ErrJobUnavailable", err)
+	}
+	var storedSummary string
+	if err := pool.QueryRow(ctx, "SELECT text FROM summaries WHERE meeting_id = $1", meetingID).Scan(&storedSummary); err != nil {
+		t.Fatalf("query summary after stale save: %v", err)
+	}
+	if storedSummary != "summary" {
+		t.Errorf("stale summary overwrote current result: %q", storedSummary)
 	}
 	if err := pool.QueryRow(ctx, "SELECT status, stage, locked_by FROM processing_jobs WHERE id = $1", jobID).Scan(&status, &stage, &lockedBy); err != nil {
 		t.Fatalf("query saved summary job: %v", err)
@@ -252,35 +310,47 @@ func TestDispatcherClaimHeartbeatAndReclaim(t *testing.T) {
 	if status != domain.JobRunning || stage != domain.StageSummarizing || lockedBy == nil {
 		t.Errorf("SaveSummary changed job transition: %s/%s locked_by=%v", status, stage, lockedBy)
 	}
-	if err := second.Finish(ctx, reclaimed, "other-worker", domain.JobCompleted, domain.StageCompleted, nil, nil); err != nil {
+	if err := second.Finish(ctx, reclaimed, domain.JobCompleted, domain.StageCompleted, nil, nil); err != nil {
 		t.Fatalf("finish completed job: %v", err)
 	}
 	var storedReasonCode *string
 	var storedNextAttempt, lockedAt, leaseExpiresAt, heartbeatAt *time.Time
 	if err := pool.QueryRow(ctx,
-		`SELECT status, stage, reason_code, reason, next_attempt_at, locked_by, locked_at, lease_expires_at, heartbeat_at, transient_failures
+		`SELECT status, stage, reason_code, reason, next_attempt_at, claim_id, locked_by, locked_at, lease_expires_at, heartbeat_at, transient_failures
 		FROM processing_jobs WHERE id = $1`,
 		jobID,
-	).Scan(&status, &stage, &storedReasonCode, &storedReason, &storedNextAttempt, &lockedBy, &lockedAt, &leaseExpiresAt, &heartbeatAt, &transientFailures); err != nil {
+	).Scan(&status, &stage, &storedReasonCode, &storedReason, &storedNextAttempt, &claimID, &lockedBy, &lockedAt, &leaseExpiresAt, &heartbeatAt, &transientFailures); err != nil {
 		t.Fatalf("query completed job: %v", err)
 	}
 	if status != domain.JobCompleted || stage != domain.StageCompleted || storedReasonCode != nil || storedReason != nil || storedNextAttempt != nil {
 		t.Errorf("completed diagnostics = %s/%s reason_code=%v reason=%v next=%v", status, stage, storedReasonCode, storedReason, storedNextAttempt)
 	}
-	if lockedBy != nil || lockedAt != nil || leaseExpiresAt != nil || heartbeatAt != nil || transientFailures != 0 {
-		t.Errorf("completed cleanup = locked_by=%v locked_at=%v lease=%v heartbeat=%v failures=%d", lockedBy, lockedAt, leaseExpiresAt, heartbeatAt, transientFailures)
+	if claimID != nil || lockedBy != nil || lockedAt != nil || leaseExpiresAt != nil || heartbeatAt != nil || transientFailures != 0 {
+		t.Errorf("completed cleanup = claim_id=%v locked_by=%v locked_at=%v lease=%v heartbeat=%v failures=%d", claimID, lockedBy, lockedAt, leaseExpiresAt, heartbeatAt, transientFailures)
+	}
+	if err := store.SaveSummary(ctx, claimed.job, domain.Summary{MeetingID: meetingID, Text: "stale completed summary"}); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale SaveSummary() after completion error = %v, want ErrJobUnavailable", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT text FROM summaries WHERE meeting_id = $1", meetingID).Scan(&storedSummary); err != nil {
+		t.Fatalf("query completed summary after stale save: %v", err)
+	}
+	if storedSummary != "summary" {
+		t.Errorf("stale summary overwrote completed result: %q", storedSummary)
 	}
 
-	if _, err := pool.Exec(ctx,
-		"UPDATE processing_jobs SET status = 'running', locked_by = 'other-worker', lease_expires_at = now() + interval '1 minute' WHERE id = $1",
+	var failedClaimID string
+	if err := pool.QueryRow(ctx,
+		`UPDATE processing_jobs
+		SET status = 'running', claim_id = gen_random_uuid(), locked_by = 'other-worker', lease_expires_at = now() + interval '1 minute'
+		WHERE id = $1 RETURNING claim_id::text`,
 		jobID,
-	); err != nil {
+	).Scan(&failedClaimID); err != nil {
 		t.Fatalf("prepare failed-job candidate: %v", err)
 	}
-	failedJob := domain.ProcessingJob{ID: jobID}
+	failedJob := domain.ProcessingJob{ID: jobID, ClaimID: &failedClaimID}
 	failureCode := "permanent"
 	failureReason := "speech recognition failed"
-	if err := second.Finish(ctx, failedJob, "other-worker", domain.JobFailed, domain.StageFailed, &failureCode, &failureReason); err != nil {
+	if err := second.Finish(ctx, failedJob, domain.JobFailed, domain.StageFailed, &failureCode, &failureReason); err != nil {
 		t.Fatalf("Finish() error = %v", err)
 	}
 	if err := pool.QueryRow(ctx, "SELECT status, reason_code, reason FROM processing_jobs WHERE id = $1", jobID).Scan(&status, &reason, &storedReason); err != nil {

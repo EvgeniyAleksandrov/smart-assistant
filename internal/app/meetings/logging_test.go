@@ -32,7 +32,7 @@ func TestUploadLifecycleLoggingRedactsFileNames(t *testing.T) {
 	if _, err := service.CompleteUpload(ctx, 3, 7, "completion-key"); err != nil {
 		t.Fatalf("CompleteUpload() error = %v", err)
 	}
-	if err := service.ProcessAssembly(ctx, assemblyCompletion()); err != nil {
+	if err := service.ProcessAssembly(ctx, assemblyCompletion().Job, assemblyCompletion()); err != nil {
 		t.Fatalf("ProcessAssembly() error = %v", err)
 	}
 	logs := entries.All()

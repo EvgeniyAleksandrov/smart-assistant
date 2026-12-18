@@ -4,6 +4,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/postgres"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/ports"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/processing"
+	"github.com/EvgeniyAleksandrov/smart-assistant/internal/domain"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
 )
@@ -50,6 +52,7 @@ func TestSummarizerMapReduceAndResume(t *testing.T) {
 	}
 	defer pool.Close()
 	var userID, uploadID, meetingID, jobID int64
+	var claimID string
 	if err := pool.QueryRow(ctx, "INSERT INTO users (login) VALUES ('summary-owner') RETURNING id").Scan(&userID); err != nil {
 		t.Fatalf("insert user: %v", err)
 	}
@@ -70,13 +73,37 @@ func TestSummarizerMapReduceAndResume(t *testing.T) {
 		t.Fatalf("insert meeting: %v", err)
 	}
 	if err := pool.QueryRow(ctx,
-		"INSERT INTO processing_jobs (meeting_id, status, stage) VALUES ($1, 'running', 'summarizing') RETURNING id",
+		`INSERT INTO processing_jobs (meeting_id, status, stage, claim_id, locked_by, locked_at, lease_expires_at, heartbeat_at)
+		VALUES ($1, 'running', 'summarizing', gen_random_uuid(), 'worker', now(), now() + interval '1 hour', now())
+		RETURNING id, claim_id::text`,
 		meetingID,
-	).Scan(&jobID); err != nil {
+	).Scan(&jobID, &claimID); err != nil {
 		t.Fatalf("insert job: %v", err)
 	}
 
 	store := postgres.NewJobStore(pool)
+	claimed := domain.ProcessingJob{ID: jobID, MeetingID: meetingID, ClaimID: &claimID}
+	stale := claimed
+	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", jobID); err != nil {
+		t.Fatalf("expire summary lease: %v", err)
+	}
+	dispatcher := processing.NewDispatcher(store, time.Minute)
+	current, err := dispatcher.Claim(ctx, "worker")
+	if err != nil {
+		t.Fatalf("reclaim summary job: %v", err)
+	}
+	claimed = current
+	stalePart := domain.SummaryPart{JobID: jobID, PartNumber: 1, Text: "stale", Provider: "stale", Model: "stale"}
+	if err := store.SaveSummaryPart(ctx, stale, stalePart); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale SaveSummaryPart() error = %v, want ErrJobUnavailable", err)
+	}
+	var stalePartCount int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM summary_parts WHERE job_id = $1", jobID).Scan(&stalePartCount); err != nil {
+		t.Fatal(err)
+	}
+	if stalePartCount != 0 {
+		t.Errorf("stale summary parts = %d, want 0", stalePartCount)
+	}
 	failingLLM := llmmock.New(
 		llmmock.Scenario{Result: ports.TextResult{Text: "коротко"}},
 		llmmock.Scenario{Result: ports.TextResult{Text: "коротко"}},
@@ -87,7 +114,7 @@ func TestSummarizerMapReduceAndResume(t *testing.T) {
 		t.Fatalf("NewSummarizer() error = %v", err)
 	}
 	text := strings.Repeat("Предложение для суммаризации встречи. ", 8)
-	if _, err := failingSummarizer.Summarize(ctx, jobID, text); err == nil {
+	if _, err := failingSummarizer.Summarize(ctx, claimed, text); err == nil {
 		t.Fatal("Summarize() succeeded during mid-map provider failure")
 	}
 	if failingLLM.Calls() != 3 {
@@ -98,7 +125,7 @@ func TestSummarizerMapReduceAndResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewSummarizer() error = %v", err)
 	}
-	summary, err := summarizer.Summarize(ctx, jobID, text)
+	summary, err := summarizer.Summarize(ctx, claimed, text)
 	if err != nil {
 		t.Fatalf("Summarize() error = %v", err)
 	}
@@ -119,7 +146,7 @@ func TestSummarizerMapReduceAndResume(t *testing.T) {
 	if calls >= partCount {
 		t.Errorf("resume repeated ready notes: recovery calls=%d parts=%d", calls, partCount)
 	}
-	if _, err := summarizer.Summarize(ctx, jobID, text); err != nil {
+	if _, err := summarizer.Summarize(ctx, claimed, text); err != nil {
 		t.Fatalf("repeated Summarize() error = %v", err)
 	}
 	if llm.Calls() != calls {

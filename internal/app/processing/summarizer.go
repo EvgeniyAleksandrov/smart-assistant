@@ -13,7 +13,7 @@ import (
 
 type SummaryStore interface {
 	SummaryParts(context.Context, int64, int) ([]domain.SummaryPart, error)
-	SaveSummaryPart(context.Context, domain.SummaryPart) error
+	SaveSummaryPart(context.Context, domain.ProcessingJob, domain.SummaryPart) error
 }
 
 type Summarizer struct {
@@ -60,18 +60,18 @@ func NewSummarizer(store SummaryStore, llm ports.LLMClient, chunkBytes, reduceBy
 	return summarizer, nil
 }
 
-func (s *Summarizer) Summarize(ctx context.Context, jobID int64, text string) (domain.Summary, error) {
+func (s *Summarizer) Summarize(ctx context.Context, job domain.ProcessingJob, text string) (domain.Summary, error) {
 	chunks := ChunkText(text, s.chunkBytes)
 	if len(chunks) == 0 {
 		chunks = []TextChunk{{Text: "", Start: 0, End: 0}}
 	}
-	notes, provider, model, err := s.processRound(ctx, jobID, 0, chunks)
+	notes, provider, model, err := s.processRound(ctx, job, 0, chunks)
 	if err != nil {
 		return domain.Summary{}, err
 	}
 	for round := 1; len(notes) > 1; round++ {
 		chunks = ChunkText(joinNotes(notes), s.reduceBytes)
-		notes, provider, model, err = s.processRound(ctx, jobID, round, chunks)
+		notes, provider, model, err = s.processRound(ctx, job, round, chunks)
 		if err != nil {
 			return domain.Summary{}, err
 		}
@@ -79,14 +79,14 @@ func (s *Summarizer) Summarize(ctx context.Context, jobID int64, text string) (d
 	return domain.Summary{Text: notes[0], Provider: provider, Model: model, CreatedAt: s.now()}, nil
 }
 
-func (s *Summarizer) processRound(ctx context.Context, jobID int64, round int, chunks []TextChunk) ([]string, string, string, error) {
-	existing, err := s.store.SummaryParts(ctx, jobID, round)
+func (s *Summarizer) processRound(ctx context.Context, job domain.ProcessingJob, round int, chunks []TextChunk) ([]string, string, string, error) {
+	existing, err := s.store.SummaryParts(ctx, job.ID, round)
 	if err != nil {
 		return nil, "", "", err
 	}
 	logging.FromContext(ctx).Debug("summary parts loaded",
 		zap.String("component", "summarizer"),
-		zap.Int64("job_id", jobID),
+		zap.Int64("job_id", job.ID),
 		zap.Int("round", round),
 		zap.Int("part_count", len(existing)),
 	)
@@ -120,7 +120,7 @@ func (s *Summarizer) processRound(ctx context.Context, jobID int64, round int, c
 				return nil, "", "", err
 			}
 			part = domain.SummaryPart{
-				JobID:       jobID,
+				JobID:       job.ID,
 				Round:       round,
 				PartNumber:  partNumber,
 				SourceStart: chunk.Start,
@@ -131,14 +131,14 @@ func (s *Summarizer) processRound(ctx context.Context, jobID int64, round int, c
 				CreatedAt:   s.now(),
 			}
 			saveCtx, saveCancel := optionalTimeout(context.WithoutCancel(ctx), s.saveTimeout)
-			err = s.store.SaveSummaryPart(saveCtx, part)
+			err = s.store.SaveSummaryPart(saveCtx, job, part)
 			saveCancel()
 			if err != nil {
 				return nil, "", "", err
 			}
 			logging.FromContext(ctx).Debug("summary part saved",
 				zap.String("component", "summarizer"),
-				zap.Int64("job_id", jobID),
+				zap.Int64("job_id", job.ID),
 				zap.Int("round", round),
 				zap.Int("part_number", partNumber),
 			)

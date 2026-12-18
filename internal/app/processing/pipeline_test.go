@@ -13,15 +13,18 @@ import (
 )
 
 func TestPipelineStagesAndResults(t *testing.T) {
+	originalClaimID := "original-claim"
+	reloadedClaimID := "reloaded-claim"
 	store := &fakePipelineStore{state: domain.PipelineState{Completion: domain.CompletionResult{
 		Meeting: domain.Meeting{ID: 7},
 		Upload:  domain.UploadSession{ID: 11, FileSize: 4, PartCount: 1, ChecksumSHA256: make([]byte, 32)},
+		Job:     domain.ProcessingJob{ID: 31, ClaimID: &reloadedClaimID},
 	}}}
 	assembly := &fakeAssembly{store: store}
 	speech := speechmock.New(speechmock.Scenario{Result: ports.TextResult{Text: "full transcript", Language: "ru"}})
 	llm := llmmock.New(llmmock.Scenario{Result: ports.TextResult{Text: "short summary"}})
 	pipeline := NewPipeline(store, assembly, fakeMedia{}, speech, llm, time.Second)
-	job := domain.ProcessingJob{ID: 31, Stage: domain.StageAssembling}
+	job := domain.ProcessingJob{ID: 31, Stage: domain.StageAssembling, ClaimID: &originalClaimID}
 	for index := range 4 {
 		result := pipeline.Process(context.Background(), job)
 		if result.TransitionSaved != (index == 0) {
@@ -43,6 +46,22 @@ func TestPipelineStagesAndResults(t *testing.T) {
 	}
 	if assembly.deletedNormalized != 1 {
 		t.Errorf("normalized WAV deletions = %d, want 1", assembly.deletedNormalized)
+	}
+	assertClaimIDs(t, store.savedClaims, originalClaimID)
+	if assembly.claimed.ClaimID == nil || *assembly.claimed.ClaimID != originalClaimID {
+		t.Errorf("assembly claim = %+v, want %q", assembly.claimed, originalClaimID)
+	}
+}
+
+func assertClaimIDs(t *testing.T, jobs []domain.ProcessingJob, want string) {
+	t.Helper()
+	if len(jobs) == 0 {
+		t.Fatal("no claimed jobs were saved")
+	}
+	for _, job := range jobs {
+		if job.ClaimID == nil || *job.ClaimID != want {
+			t.Errorf("saved claim ID = %v, want %q", job.ClaimID, want)
+		}
 	}
 }
 
@@ -106,6 +125,23 @@ func TestPipelineAssemblyErrorsUseCommonPolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPipelineClaimLostDoesNotFailJob(t *testing.T) {
+	t.Run("load state", func(t *testing.T) {
+		pipeline := NewPipeline(&fakePipelineStore{err: domain.ErrJobUnavailable}, &fakeAssembly{}, nil, nil, nil, time.Second)
+		result := pipeline.Process(context.Background(), domain.ProcessingJob{ID: 31, Stage: domain.StageTranscribing})
+		if result.Status != domain.JobQueued || !result.ClaimLost || result.ReasonCode != nil {
+			t.Errorf("claim loss result = %+v, want queued with ClaimLost", result)
+		}
+	})
+	t.Run("assembly", func(t *testing.T) {
+		pipeline := NewPipeline(&fakePipelineStore{}, &fakeAssembly{err: domain.ErrJobUnavailable}, nil, nil, nil, time.Second)
+		result := pipeline.Process(context.Background(), domain.ProcessingJob{ID: 31, Stage: domain.StageAssembling})
+		if result.Status != domain.JobQueued || !result.ClaimLost || result.ReasonCode != nil {
+			t.Errorf("claim loss result = %+v, want queued with ClaimLost", result)
+		}
+	})
 }
 
 func TestPipelineRetryBackoffUsesTransientFailures(t *testing.T) {
@@ -259,6 +295,7 @@ func TestPipelineTimeoutOptions(t *testing.T) {
 type fakePipelineStore struct {
 	state              domain.PipelineState
 	err                error
+	savedClaims        []domain.ProcessingJob
 	savedWithoutCancel bool
 	saveHasDeadline    bool
 	saveDeadline       time.Time
@@ -268,19 +305,22 @@ func (s *fakePipelineStore) PipelineState(context.Context, int64) (domain.Pipeli
 	return s.state, s.err
 }
 
-func (s *fakePipelineStore) SaveNormalized(_ context.Context, _ int64, artifact ports.AudioArtifact, _ ports.MediaInfo) error {
+func (s *fakePipelineStore) SaveNormalized(_ context.Context, job domain.ProcessingJob, artifact ports.AudioArtifact, _ ports.MediaInfo) error {
+	s.savedClaims = append(s.savedClaims, job)
 	s.state.NormalizedPath = artifact.Path
 	return nil
 }
 
-func (s *fakePipelineStore) SaveTranscription(ctx context.Context, _ int64, transcription domain.Transcription) error {
+func (s *fakePipelineStore) SaveTranscription(ctx context.Context, job domain.ProcessingJob, transcription domain.Transcription) error {
+	s.savedClaims = append(s.savedClaims, job)
 	s.savedWithoutCancel = ctx.Err() == nil
 	s.saveDeadline, s.saveHasDeadline = ctx.Deadline()
 	s.state.Transcription = &transcription
 	return nil
 }
 
-func (s *fakePipelineStore) SaveSummary(ctx context.Context, _ int64, summary domain.Summary) error {
+func (s *fakePipelineStore) SaveSummary(ctx context.Context, job domain.ProcessingJob, summary domain.Summary) error {
+	s.savedClaims = append(s.savedClaims, job)
 	s.savedWithoutCancel = ctx.Err() == nil
 	s.saveDeadline, s.saveHasDeadline = ctx.Deadline()
 	s.state.Summary = &summary
@@ -290,11 +330,13 @@ func (s *fakePipelineStore) SaveSummary(ctx context.Context, _ int64, summary do
 type fakeAssembly struct {
 	store             *fakePipelineStore
 	err               error
+	claimed           domain.ProcessingJob
 	calls             int
 	deletedNormalized int
 }
 
-func (a *fakeAssembly) ProcessAssembly(_ context.Context, result domain.CompletionResult) error {
+func (a *fakeAssembly) ProcessAssembly(_ context.Context, job domain.ProcessingJob, _ domain.CompletionResult) error {
+	a.claimed = job
 	a.calls++
 	if a.err != nil {
 		return a.err

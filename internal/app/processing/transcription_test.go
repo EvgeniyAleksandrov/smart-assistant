@@ -28,7 +28,8 @@ func TestPipelineTranscriptionPartsResumeAndCleanup(t *testing.T) {
 	)
 	pipeline := NewPipeline(store, &fakeAssembly{}, fakeMedia{}, speech, llmmock.New(), time.Millisecond,
 		WithTranscriptionSplitter(splitter), WithSaveTimeout(time.Second))
-	job := domain.ProcessingJob{ID: 31, Stage: domain.StageTranscribing}
+	claimID := "transcription-claim"
+	job := domain.ProcessingJob{ID: 31, Stage: domain.StageTranscribing, ClaimID: &claimID}
 	result := pipeline.Process(context.Background(), job)
 	if result.Status != domain.JobWaiting || speech.Calls() != 1 || store.parts[1].Text != nil {
 		t.Fatalf("mid-part failure = %+v, calls=%d, parts=%+v", result, speech.Calls(), store.parts)
@@ -47,6 +48,7 @@ func TestPipelineTranscriptionPartsResumeAndCleanup(t *testing.T) {
 	if result.Stage != domain.StageSummarizing || speech.Calls() != 3 || splitter.deleted != 2 {
 		t.Errorf("idempotent cleanup = %+v, calls=%d, deleted=%d", result, speech.Calls(), splitter.deleted)
 	}
+	assertClaimIDs(t, store.savedClaims, claimID)
 }
 
 func TestPipelineReleasesSpeechSlotBeforePartSave(t *testing.T) {
@@ -107,12 +109,14 @@ func (s *chunkStore) TranscriptionParts(context.Context, int64) ([]domain.Transc
 	return s.parts, nil
 }
 
-func (s *chunkStore) RegisterTranscriptionParts(_ context.Context, parts []domain.TranscriptionPart) error {
+func (s *chunkStore) RegisterTranscriptionParts(_ context.Context, job domain.ProcessingJob, parts []domain.TranscriptionPart) error {
+	s.savedClaims = append(s.savedClaims, job)
 	s.parts = parts
 	return nil
 }
 
-func (s *chunkStore) SaveTranscriptionPart(ctx context.Context, part domain.TranscriptionPart) error {
+func (s *chunkStore) SaveTranscriptionPart(ctx context.Context, job domain.ProcessingJob, part domain.TranscriptionPart) error {
+	s.savedClaims = append(s.savedClaims, job)
 	s.savedWithoutCancel = ctx.Err() == nil
 	s.saveDeadline, s.saveHasDeadline = ctx.Deadline()
 	if s.onSave != nil {
@@ -128,7 +132,8 @@ func (s *chunkStore) SaveTranscriptionPart(ctx context.Context, part domain.Tran
 	return nil
 }
 
-func (s *chunkStore) CompleteTranscription(ctx context.Context, _ int64) error {
+func (s *chunkStore) CompleteTranscription(_ context.Context, job domain.ProcessingJob) error {
+	s.savedClaims = append(s.savedClaims, job)
 	texts := make([]string, 0, len(s.parts))
 	for _, part := range s.parts {
 		if part.Text == nil {

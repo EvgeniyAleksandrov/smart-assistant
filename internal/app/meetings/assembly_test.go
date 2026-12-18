@@ -26,7 +26,7 @@ func TestProcessAssemblyReturnsErrorsWithoutRecordingResult(t *testing.T) {
 			store := &assemblyStore{}
 			storage := &assemblyStorage{err: tt.err}
 			service := NewUploadService(store, storage, 1024, 128, time.Minute)
-			err := service.ProcessAssembly(context.Background(), assemblyCompletion())
+			err := service.ProcessAssembly(context.Background(), assemblyCompletion().Job, assemblyCompletion())
 			if !errors.Is(err, tt.err) {
 				t.Fatalf("ProcessAssembly() error = %v, want %v", err, tt.err)
 			}
@@ -41,7 +41,7 @@ func TestProcessAssemblyRecordsSuccessfulResult(t *testing.T) {
 	store := &assemblyStore{}
 	storage := &assemblyStorage{artifact: ports.AudioArtifact{Path: "/audio/original.wav", Size: 12}}
 	service := NewUploadService(store, storage, 1024, 128, time.Minute)
-	if err := service.ProcessAssembly(context.Background(), assemblyCompletion()); err != nil {
+	if err := service.ProcessAssembly(context.Background(), assemblyCompletion().Job, assemblyCompletion()); err != nil {
 		t.Fatalf("ProcessAssembly() error = %v", err)
 	}
 	if store.recordCalls != 1 || storage.deleteCalls != 1 {
@@ -118,7 +118,7 @@ func (s *assemblyStore) CompleteUpload(context.Context, int64, int64, string, ti
 	return s.completion, nil
 }
 
-func (s *assemblyStore) RecordAssembly(context.Context, domain.CompletionResult, ports.AudioArtifact) error {
+func (s *assemblyStore) RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) error {
 	s.recordCalls++
 	return nil
 }

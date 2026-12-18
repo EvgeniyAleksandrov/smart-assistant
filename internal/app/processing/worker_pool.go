@@ -14,9 +14,9 @@ import (
 
 type JobDispatcher interface {
 	Claim(context.Context, string) (domain.ProcessingJob, error)
-	Heartbeat(context.Context, int64, string) (domain.ProcessingJob, error)
-	Release(context.Context, domain.ProcessingJob, string, domain.JobStatus, domain.JobStage, *time.Time, *string, *string) error
-	Finish(context.Context, domain.ProcessingJob, string, domain.JobStatus, domain.JobStage, *string, *string) error
+	Heartbeat(context.Context, domain.ProcessingJob) (domain.ProcessingJob, error)
+	Release(context.Context, domain.ProcessingJob, domain.JobStatus, domain.JobStage, *time.Time, *string, *string) error
+	Finish(context.Context, domain.ProcessingJob, domain.JobStatus, domain.JobStage, *string, *string) error
 }
 
 type JobResult struct {
@@ -26,6 +26,7 @@ type JobResult struct {
 	ReasonCode      *string
 	Reason          *string
 	TransitionSaved bool
+	ClaimLost       bool
 }
 
 type JobHandler interface {
@@ -59,32 +60,21 @@ func (p *WorkerPool) Run(ctx context.Context) {
 		zap.Int("workers", p.workers),
 	)
 	defer logging.FromContext(ctx).Info("worker pool stopped", zap.String("component", "worker"))
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	jobs := make(chan domain.ProcessingJob, p.workers)
-	dispatchDone := make(chan struct{})
-	go func() {
-		defer close(dispatchDone)
-		p.dispatch(runCtx, jobs)
-	}()
-
 	var workers sync.WaitGroup
 	workers.Add(p.workers)
 	for index := range p.workers {
 		workerID := fmt.Sprintf("worker-%d", index+1)
 		go func() {
 			defer workers.Done()
-			p.work(runCtx, jobs, workerID)
+			p.work(ctx, workerID)
 		}()
 	}
-	<-dispatchDone
-	close(jobs)
 	workers.Wait()
 }
 
-func (p *WorkerPool) dispatch(ctx context.Context, jobs chan<- domain.ProcessingJob) {
+func (p *WorkerPool) work(ctx context.Context, workerID string) {
 	for {
-		job, err := p.dispatcher.Claim(ctx, "dispatcher")
+		job, err := p.dispatcher.Claim(ctx, workerID)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -92,12 +82,12 @@ func (p *WorkerPool) dispatch(ctx context.Context, jobs chan<- domain.Processing
 			if errors.Is(err, domain.ErrJobUnavailable) {
 				logging.FromContext(ctx).Debug("worker poll empty",
 					zap.String("component", "worker"),
-					zap.String("worker_id", "dispatcher"),
+					zap.String("worker_id", workerID),
 				)
 			} else {
 				logging.FromContext(ctx).Error("worker poll failed",
 					zap.String("component", "worker"),
-					zap.String("worker_id", "dispatcher"),
+					zap.String("worker_id", workerID),
 					zap.String("reason_code", "claim_failed"),
 				)
 			}
@@ -106,17 +96,6 @@ func (p *WorkerPool) dispatch(ctx context.Context, jobs chan<- domain.Processing
 			}
 			continue
 		}
-		select {
-		case jobs <- job:
-		case <-ctx.Done():
-			p.release(ctx, job, "dispatcher", domain.JobQueued, job.Stage, nil, nil, nil)
-			return
-		}
-	}
-}
-
-func (p *WorkerPool) work(ctx context.Context, jobs <-chan domain.ProcessingJob, workerID string) {
-	for job := range jobs {
 		p.process(ctx, job, workerID)
 	}
 }
@@ -137,7 +116,7 @@ func (p *WorkerPool) process(ctx context.Context, job domain.ProcessingJob, work
 				heartbeatDone <- nil
 				return
 			case <-ticker.C:
-				if _, err := p.dispatcher.Heartbeat(jobCtx, job.ID, ownerID); err != nil {
+				if _, err := p.dispatcher.Heartbeat(jobCtx, job); err != nil {
 					logging.FromContext(jobCtx).Error("worker heartbeat failed",
 						zap.String("component", "worker"),
 						zap.String("worker_id", ownerID),
@@ -162,7 +141,7 @@ func (p *WorkerPool) process(ctx context.Context, job domain.ProcessingJob, work
 	result := p.handler.Process(jobCtx, job)
 	cancel()
 	heartbeatErr := <-heartbeatDone
-	if result.TransitionSaved {
+	if result.TransitionSaved || result.ClaimLost {
 		return
 	}
 	if ctx.Err() != nil {
@@ -179,12 +158,12 @@ func (p *WorkerPool) release(ctx context.Context, job domain.ProcessingJob, work
 	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	if status == domain.JobCompleted || status == domain.JobFailed {
-		if err := p.dispatcher.Finish(releaseCtx, job, workerID, status, stage, reasonCode, reason); err != nil {
+		if err := p.dispatcher.Finish(releaseCtx, job, status, stage, reasonCode, reason); err != nil {
 			logTransitionError(releaseCtx, job, workerID, status, stage)
 		}
 		return
 	}
-	if err := p.dispatcher.Release(releaseCtx, job, workerID, status, stage, nextAttemptAt, reasonCode, reason); err != nil {
+	if err := p.dispatcher.Release(releaseCtx, job, status, stage, nextAttemptAt, reasonCode, reason); err != nil {
 		logTransitionError(releaseCtx, job, workerID, status, stage)
 	}
 }

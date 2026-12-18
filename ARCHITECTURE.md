@@ -50,7 +50,7 @@ flowchart TB
     UPLOAD[Upload service + local audio]
     CATALOG[Catalog + PostgreSQL FTS search]
     PIPELINE[Processing pipeline]
-    WORKERS[Dispatcher + worker pool]
+    WORKERS[Worker pool + PostgreSQL claims]
     SUMMARY[Map/reduce summarizer]
     CHAT[Async chat + memory store]
     GATE[Provider gate + provider_states]
@@ -76,7 +76,7 @@ flowchart TB
     CHAT --> GATE
 ```
 
-Composition root запускает PostgreSQL worker pool, upload cleanup, chat workers и chat cleanup. Сборка выполняется стадией `assembling` основного pipeline, поэтому отдельный assembly worker для корректной обработки не требуется. HTTP server обслуживает auth, upload, catalog/search и chat endpoints.
+Composition root запускает PostgreSQL worker pool, upload cleanup, chat workers и chat cleanup. Сборка выполняется стадией `assembling` основного pipeline; отдельного assembly worker нет. HTTP server обслуживает auth, upload, catalog/search и chat endpoints.
 
 ## 4. Модель PostgreSQL
 
@@ -164,6 +164,7 @@ erDiagram
         text reason_code
         text reason
         timestamptz next_attempt_at
+        uuid claim_id
         text locked_by
         timestamptz lease_expires_at
         timestamptz heartbeat_at
@@ -206,7 +207,7 @@ erDiagram
 
 `PROVIDER_STATES` не связана внешним ключом с конкретной задачей: `provider` — primary key, а `blocked_until`, `reason_code` и `updated_at` описывают общую паузу провайдера.
 
-Миграции `000001_init.up.sql` и `000002_provider_retries_and_transcription_parts.up.sql` являются источником полного списка полей и CHECK-ограничений. `upload_sessions.status` — `open/completed/expired`; job status — `queued/running/waiting/completed/failed`; stage — `assembling/normalizing/transcribing/summarizing/completed/failed`. Часть транскрипции длится не более 300 секунд. Текст, язык, provider и model части либо все заполнены, либо все отсутствуют.
+Миграции `000001_init.up.sql`, `000002_provider_retries_and_transcription_parts.up.sql` и `000003_processing_job_claims.up.sql` являются источником полного списка полей и CHECK-ограничений. `upload_sessions.status` — `open/completed/expired`; job status — `queued/running/waiting/completed/failed`; stage — `assembling/normalizing/transcribing/summarizing/completed/failed`. Часть транскрипции длится не более 300 секунд. Текст, язык, provider и model части либо все заполнены, либо все отсутствуют.
 
 ### 4.2 Индексы и уникальность
 
@@ -234,13 +235,16 @@ erDiagram
 | Регистрация | Создание `users` и связанных `user_credentials` |
 | `CompleteUpload` | `SELECT ... FOR UPDATE` upload, проверка непрерывности/размеров частей, переход в completed, создание meeting и queued/assembling job |
 | Повторный `CompleteUpload` | Под тем же completion key возвращает существующие meeting/job; другой ключ отклоняется |
-| `RecordAssembly` | Upsert original `audio_assets` и переход job в queued/normalizing |
-| `Claim` | Выбор queued/due waiting/expired running через `FOR UPDATE SKIP LOCKED`, установка running, owner, lease и increment attempt |
-| `SaveNormalized` | Upsert normalized asset с медиаинформацией |
-| `RegisterTranscriptionParts` | Регистрация полного детерминированного набора частей одной транзакцией |
-| `CompleteTranscription` | Lock job/parts, проверка полноты и сборка единой `transcriptions` запись |
+| `RecordAssembly` | Lock текущего `claim_id`, upsert original `audio_assets` и переход job в queued/normalizing |
+| `Claim` | Выбор queued/due waiting/expired running через `FOR UPDATE SKIP LOCKED`, установка running, нового UUID `claim_id`, owner, lease и increment attempt |
+| `SaveNormalized` | Lock текущего `claim_id` и upsert normalized asset с медиаинформацией |
+| `RegisterTranscriptionParts` | Lock текущего `claim_id` и регистрация полного детерминированного набора частей |
+| `SaveTranscriptionPart` | Lock текущего `claim_id`, upsert части и сброс retry-счётчиков |
+| `CompleteTranscription` | Lock текущего `claim_id` и parts, проверка полноты и сборка единой `transcriptions` запись |
+| `SaveSummaryPart` | Lock текущего `claim_id`, идемпотентная вставка и проверка существующей части |
+| Финальные тексты | Lock текущего `claim_id` и upsert `transcriptions` или `summaries` |
 
-Heartbeat, Release/Finish, сохранение отдельных transcription/summary parts и финальных текстов используют атомарные SQL statements либо upsert. Переходы Release/Finish дополнительно проверяют `id`, `locked_by` и `status='running'`, поэтому прежний владелец не перезаписывает reclaimed job.
+Heartbeat и Release/Finish проверяют `(id, claim_id, status='running')`; `locked_by` остаётся только диагностическим полем. Каждое сохранение результата использует `SELECT ... FOR UPDATE` текущего захвата в той же транзакции, поэтому операция прежнего захвата отклоняется целиком и не может изменить данные после reclaim.
 
 ## 5. Pipeline обработки
 
@@ -294,9 +298,9 @@ sequenceDiagram
 
 ## 6. Worker pool, lease и provider gate
 
-`processing.Dispatcher` выбирает queued, наступившие waiting и running с истёкшим lease. `FOR UPDATE SKIP LOCKED` исключает выбор одной строки параллельными dispatchers. Каждый worker получает ownership и продлевает `lease_expires_at` через heartbeat. Ошибка heartbeat отменяет job context; Release/Finish старого владельца больше не проходит после reclaim.
+Каждый свободный worker сам вызывает `processing.Dispatcher.Claim`; буфера заранее захваченных задач нет, поэтому lease начинается непосредственно перед обработкой. Dispatcher выбирает queued, наступившие waiting и running с истёкшим lease, а `FOR UPDATE SKIP LOCKED` исключает выбор одной строки параллельными workers. Каждый захват получает новый UUID `claim_id`; worker продлевает `lease_expires_at` через heartbeat с тем же идентификатором. Ошибка heartbeat отменяет job context. После reclaim heartbeat, Release/Finish и сохранение результатов прежнего захвата отклоняются даже при совпадающем `locked_by`.
 
-По SIGTERM/SIGINT отменяется общий context. Dispatcher прекращает claim, workers завершают текущую реакцию на отмену и возвращают незавершённую работу в queued с той же stage. Release выполняется с независимым 5-секундным timeout. Сохранение полученных текстов и parts также использует `SAVE_TIMEOUT` без унаследованной отмены, но новый provider-вызов после отмены не начинается. Composition root дожидается остановки processing, upload cleanup, chat workers и chat cleanup; HTTP shutdown имеет собственный `HTTP_SHUTDOWN_TIMEOUT`.
+По SIGTERM/SIGINT отменяется общий context. Workers прекращают claim, завершают текущую реакцию на отмену и возвращают незавершённую работу в queued с той же stage. Release выполняется с независимым 5-секундным timeout. Сохранение полученных текстов и parts также использует `SAVE_TIMEOUT` без унаследованной отмены, но новый provider-вызов после отмены не начинается. Composition root дожидается остановки processing, upload cleanup, chat workers и chat cleanup; HTTP shutdown имеет собственный `HTTP_SHUTDOWN_TIMEOUT`.
 
 Каждый внешний Speech/LLM-вызов ограничен `EXTERNAL_TIMEOUT`. `processing.ClassifyError` разделяет:
 

@@ -2,6 +2,7 @@ package processing
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"time"
 
@@ -11,13 +12,13 @@ import (
 
 type PipelineStore interface {
 	PipelineState(context.Context, int64) (domain.PipelineState, error)
-	SaveNormalized(context.Context, int64, ports.AudioArtifact, ports.MediaInfo) error
-	SaveTranscription(context.Context, int64, domain.Transcription) error
-	SaveSummary(context.Context, int64, domain.Summary) error
+	SaveNormalized(context.Context, domain.ProcessingJob, ports.AudioArtifact, ports.MediaInfo) error
+	SaveTranscription(context.Context, domain.ProcessingJob, domain.Transcription) error
+	SaveSummary(context.Context, domain.ProcessingJob, domain.Summary) error
 }
 
 type AssemblyProcessor interface {
-	ProcessAssembly(context.Context, domain.CompletionResult) error
+	ProcessAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult) error
 	DeleteNormalized(context.Context, domain.PipelineState) error
 }
 
@@ -44,7 +45,7 @@ type Pipeline struct {
 }
 
 type JobSummarizer interface {
-	Summarize(context.Context, int64, string) (domain.Summary, error)
+	Summarize(context.Context, domain.ProcessingJob, string) (domain.Summary, error)
 }
 
 type PipelineOption func(*Pipeline)
@@ -117,12 +118,12 @@ func (p *Pipeline) Process(ctx context.Context, job domain.ProcessingJob) (resul
 	state, err := p.store.PipelineState(ctx, job.ID)
 	if err != nil {
 		logStoreError("load_state")
-		return JobResult{Status: domain.JobQueued, Stage: job.Stage}
+		return storeErrorResult(job, err)
 	}
 	switch job.Stage {
 	case domain.StageAssembling:
 		if state.OriginalPath == "" {
-			if err := p.assembly.ProcessAssembly(ctx, state.Completion); err != nil {
+			if err := p.assembly.ProcessAssembly(ctx, job, state.Completion); err != nil {
 				return p.errorResult(ctx, job, err, StageAssembly)
 			}
 			return JobResult{Status: domain.JobQueued, Stage: domain.StageNormalizing, TransitionSaved: true}
@@ -135,9 +136,9 @@ func (p *Pipeline) Process(ctx context.Context, job domain.ProcessingJob) (resul
 			if err != nil {
 				return p.errorResult(ctx, job, err, StageNormalization)
 			}
-			if err := p.store.SaveNormalized(ctx, job.ID, artifact, info); err != nil {
+			if err := p.store.SaveNormalized(ctx, job, artifact, info); err != nil {
 				logStoreError("save_normalized")
-				return JobResult{Status: domain.JobQueued, Stage: job.Stage}
+				return storeErrorResult(job, err)
 			}
 		}
 		return JobResult{Status: domain.JobQueued, Stage: domain.StageTranscribing}
@@ -170,9 +171,9 @@ func (p *Pipeline) Process(ctx context.Context, job domain.ProcessingJob) (resul
 				Model:     result.Model,
 				CreatedAt: p.now(),
 			}
-			if err := p.saveTranscription(ctx, job.ID, transcription); err != nil {
+			if err := p.saveTranscription(ctx, job, transcription); err != nil {
 				logStoreError("save_transcription")
-				return JobResult{Status: domain.JobQueued, Stage: job.Stage}
+				return storeErrorResult(job, err)
 			}
 		}
 		if p.splitter != nil {
@@ -190,7 +191,7 @@ func (p *Pipeline) Process(ctx context.Context, job domain.ProcessingJob) (resul
 			var err error
 			summary := domain.Summary{MeetingID: state.Completion.Meeting.ID, CreatedAt: p.now()}
 			if p.summarizer != nil {
-				summary, err = p.summarizer.Summarize(ctx, job.ID, state.Transcription.Text)
+				summary, err = p.summarizer.Summarize(ctx, job, state.Transcription.Text)
 			} else {
 				release, waitResult, blocked := p.beforeProvider(ctx, p.llmProvider, job, StageSummarization)
 				if blocked {
@@ -215,9 +216,9 @@ func (p *Pipeline) Process(ctx context.Context, job domain.ProcessingJob) (resul
 			if summary.CreatedAt.IsZero() {
 				summary.CreatedAt = p.now()
 			}
-			if err := p.saveSummary(ctx, job.ID, summary); err != nil {
+			if err := p.saveSummary(ctx, job, summary); err != nil {
 				logStoreError("save_summary")
-				return JobResult{Status: domain.JobQueued, Stage: job.Stage}
+				return storeErrorResult(job, err)
 			}
 		}
 		if err := p.assembly.DeleteNormalized(ctx, state); err != nil {
@@ -238,16 +239,16 @@ func (p *Pipeline) normalize(ctx context.Context, inputPath, outputPath string) 
 	return ports.AudioArtifact{Path: outputPath}, info, nil
 }
 
-func (p *Pipeline) saveTranscription(ctx context.Context, jobID int64, transcription domain.Transcription) error {
+func (p *Pipeline) saveTranscription(ctx context.Context, job domain.ProcessingJob, transcription domain.Transcription) error {
 	saveCtx, cancel := optionalTimeout(context.WithoutCancel(ctx), p.saveTimeout)
 	defer cancel()
-	return p.store.SaveTranscription(saveCtx, jobID, transcription)
+	return p.store.SaveTranscription(saveCtx, job, transcription)
 }
 
-func (p *Pipeline) saveSummary(ctx context.Context, jobID int64, summary domain.Summary) error {
+func (p *Pipeline) saveSummary(ctx context.Context, job domain.ProcessingJob, summary domain.Summary) error {
 	saveCtx, cancel := optionalTimeout(context.WithoutCancel(ctx), p.saveTimeout)
 	defer cancel()
-	return p.store.SaveSummary(saveCtx, jobID, summary)
+	return p.store.SaveSummary(saveCtx, job, summary)
 }
 
 func (p *Pipeline) beforeProvider(ctx context.Context, provider string, job domain.ProcessingJob, stage ErrorStage) (func(), JobResult, bool) {
@@ -283,9 +284,16 @@ func (p *Pipeline) clearProvider(ctx context.Context, provider string) {
 	}
 }
 
+func storeErrorResult(job domain.ProcessingJob, err error) JobResult {
+	return JobResult{Status: domain.JobQueued, Stage: job.Stage, ClaimLost: errors.Is(err, domain.ErrJobUnavailable)}
+}
+
 func (p *Pipeline) errorResult(ctx context.Context, job domain.ProcessingJob, err error, stage ErrorStage) JobResult {
+	if errors.Is(err, domain.ErrJobUnavailable) {
+		return storeErrorResult(job, err)
+	}
 	if ctx.Err() != nil {
-		return JobResult{Status: domain.JobQueued, Stage: job.Stage}
+		return storeErrorResult(job, err)
 	}
 	policy := ClassifyError(err, stage)
 	switch policy.Action {

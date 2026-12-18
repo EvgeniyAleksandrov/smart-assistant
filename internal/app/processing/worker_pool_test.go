@@ -58,6 +58,9 @@ func TestWorkerPoolLimitsConcurrencyAndFinishesJobs(t *testing.T) {
 		t.Fatal("third job started with two workers")
 	case <-time.After(20 * time.Millisecond):
 	}
+	if claims := dispatcher.claimCount(); claims != 2 {
+		t.Errorf("claims while all workers are busy = %d, want 2", claims)
+	}
 	close(gate)
 	for range 6 {
 		select {
@@ -127,6 +130,31 @@ func TestWorkerPoolSkipsSavedTransition(t *testing.T) {
 	}
 }
 
+func TestWorkerPoolSkipsClaimLostTransition(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	dispatcher := newFakeDispatcher(1)
+	started := make(chan struct{})
+	pool, err := NewWorkerPool(dispatcher, JobHandlerFunc(func(context.Context, domain.ProcessingJob) JobResult {
+		close(started)
+		return JobResult{Status: domain.JobFailed, Stage: domain.StageFailed, ClaimLost: true}
+	}), 1, time.Millisecond, 5*time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewWorkerPool() error = %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		pool.Run(ctx)
+		close(done)
+	}()
+	<-started
+	cancel()
+	waitPool(t, done)
+	if dispatcher.finishedCount() != 0 || dispatcher.releasedCount() != 0 {
+		t.Errorf("lost claim wrote transition: finished=%d released=%d", dispatcher.finishedCount(), dispatcher.releasedCount())
+	}
+}
+
 func TestWorkerPoolReturnsActiveJobOnShutdown(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	dispatcher := newFakeDispatcher(1)
@@ -166,6 +194,7 @@ func waitPool(t *testing.T, done <-chan struct{}) {
 type fakeDispatcher struct {
 	mu         sync.Mutex
 	jobs       []domain.ProcessingJob
+	claims     int
 	finishErr  error
 	finished   []JobResult
 	released   []JobResult
@@ -182,22 +211,27 @@ func newFakeDispatcher(count int) *fakeDispatcher {
 	return &fakeDispatcher{jobs: jobs, finishedCh: make(chan struct{}, count), releasedCh: make(chan JobResult, count)}
 }
 
-func (d *fakeDispatcher) Claim(context.Context, string) (domain.ProcessingJob, error) {
+func (d *fakeDispatcher) Claim(ctx context.Context, workerID string) (domain.ProcessingJob, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.ProcessingJob{}, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if len(d.jobs) == 0 {
 		return domain.ProcessingJob{}, domain.ErrJobUnavailable
 	}
+	d.claims++
 	job := d.jobs[0]
+	job.LockedBy = &workerID
 	d.jobs = d.jobs[1:]
 	return job, nil
 }
 
-func (d *fakeDispatcher) Heartbeat(_ context.Context, jobID int64, _ string) (domain.ProcessingJob, error) {
-	return domain.ProcessingJob{ID: jobID}, nil
+func (d *fakeDispatcher) Heartbeat(_ context.Context, job domain.ProcessingJob) (domain.ProcessingJob, error) {
+	return job, nil
 }
 
-func (d *fakeDispatcher) Release(_ context.Context, job domain.ProcessingJob, _ string, status domain.JobStatus, stage domain.JobStage, nextAttemptAt *time.Time, reasonCode, reason *string) error {
+func (d *fakeDispatcher) Release(_ context.Context, job domain.ProcessingJob, status domain.JobStatus, stage domain.JobStage, nextAttemptAt *time.Time, reasonCode, reason *string) error {
 	result := JobResult{Status: status, Stage: stage, NextAttemptAt: nextAttemptAt, ReasonCode: reasonCode, Reason: reason}
 	d.mu.Lock()
 	d.released = append(d.released, result)
@@ -214,12 +248,18 @@ func (d *fakeDispatcher) Release(_ context.Context, job domain.ProcessingJob, _ 
 	return nil
 }
 
-func (d *fakeDispatcher) Finish(_ context.Context, _ domain.ProcessingJob, _ string, status domain.JobStatus, stage domain.JobStage, reasonCode, reason *string) error {
+func (d *fakeDispatcher) Finish(_ context.Context, _ domain.ProcessingJob, status domain.JobStatus, stage domain.JobStage, reasonCode, reason *string) error {
 	d.mu.Lock()
 	d.finished = append(d.finished, JobResult{Status: status, Stage: stage, ReasonCode: reasonCode, Reason: reason})
 	d.mu.Unlock()
 	d.finishedCh <- struct{}{}
 	return d.finishErr
+}
+
+func (d *fakeDispatcher) claimCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.claims
 }
 
 func (d *fakeDispatcher) finishedCount() int {

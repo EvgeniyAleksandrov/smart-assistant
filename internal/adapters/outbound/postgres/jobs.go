@@ -41,8 +41,9 @@ func (s *JobStore) Claim(ctx context.Context, workerID string, now time.Time, le
 		}
 		job, err = scanJob(tx.QueryRow(ctx,
 			`UPDATE processing_jobs
-			SET status = 'running', locked_by = $2, locked_at = $3, lease_expires_at = $4,
-				heartbeat_at = $3, attempt = attempt + 1, next_attempt_at = NULL, updated_at = $3
+			SET status = 'running', claim_id = gen_random_uuid(), locked_by = $2, locked_at = $3,
+				lease_expires_at = $4, heartbeat_at = $3, attempt = attempt + 1,
+				next_attempt_at = NULL, updated_at = $3
 			WHERE id = $1
 			RETURNING `+jobColumns,
 			jobID,
@@ -58,13 +59,31 @@ func (s *JobStore) Claim(ctx context.Context, workerID string, now time.Time, le
 	return job, nil
 }
 
-func (s *JobStore) Heartbeat(ctx context.Context, jobID int64, workerID string, now time.Time, lease time.Duration) (domain.ProcessingJob, error) {
+func lockClaimedJob(ctx context.Context, tx pgx.Tx, claimed domain.ProcessingJob) (int64, error) {
+	var meetingID int64
+	err := tx.QueryRow(ctx,
+		`SELECT meeting_id FROM processing_jobs
+		WHERE id = $1 AND claim_id = $2::uuid AND status = 'running'
+		FOR UPDATE`,
+		claimed.ID,
+		claimed.ClaimID,
+	).Scan(&meetingID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, domain.ErrJobUnavailable
+	}
+	if err != nil {
+		return 0, fmt.Errorf("lock claimed processing job: %w", err)
+	}
+	return meetingID, nil
+}
+
+func (s *JobStore) Heartbeat(ctx context.Context, claimed domain.ProcessingJob, now time.Time, lease time.Duration) (domain.ProcessingJob, error) {
 	job, err := scanJob(s.pool.QueryRow(ctx,
 		`UPDATE processing_jobs SET heartbeat_at = $3, lease_expires_at = $4, updated_at = $3
-		WHERE id = $1 AND locked_by = $2 AND status = 'running' AND lease_expires_at > $3
+		WHERE id = $1 AND claim_id = $2::uuid AND status = 'running' AND lease_expires_at > $3
 		RETURNING `+jobColumns,
-		jobID,
-		workerID,
+		claimed.ID,
+		claimed.ClaimID,
 		now,
 		now.Add(lease),
 	))
@@ -77,10 +96,10 @@ func (s *JobStore) Heartbeat(ctx context.Context, jobID int64, workerID string, 
 	return job, nil
 }
 
-func (s *JobStore) Release(ctx context.Context, jobID int64, workerID string, status domain.JobStatus, stage domain.JobStage, nextAttemptAt *time.Time, reasonCode, _ *string, now time.Time) error {
+func (s *JobStore) Release(ctx context.Context, claimed domain.ProcessingJob, status domain.JobStatus, stage domain.JobStage, nextAttemptAt *time.Time, reasonCode, _ *string, now time.Time) error {
 	result, err := s.pool.Exec(ctx,
 		`UPDATE processing_jobs
-		SET status = $3, stage = $4, next_attempt_at = $5, reason_code = $6, reason = NULL, locked_by = NULL,
+		SET status = $3, stage = $4, next_attempt_at = $5, reason_code = $6, reason = NULL, claim_id = NULL, locked_by = NULL,
 			locked_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
 			transient_failures = CASE
 				WHEN $3 = 'waiting' AND $6 IN ('rate_limited', 'unavailable') THEN 0
@@ -97,9 +116,9 @@ func (s *JobStore) Release(ctx context.Context, jobID int64, workerID string, st
 				ELSE provider_wait_failures
 			END,
 			updated_at = $7
-		WHERE id = $1 AND locked_by = $2 AND status = 'running'`,
-		jobID,
-		workerID,
+		WHERE id = $1 AND claim_id = $2::uuid AND status = 'running'`,
+		claimed.ID,
+		claimed.ClaimID,
 		status,
 		stage,
 		nextAttemptAt,
@@ -115,7 +134,7 @@ func (s *JobStore) Release(ctx context.Context, jobID int64, workerID string, st
 	return nil
 }
 
-const jobColumns = "id, meeting_id, status, stage, attempt, transient_failures, provider_wait_failures, reason_code, reason, next_attempt_at, locked_by, locked_at, lease_expires_at, heartbeat_at, created_at, updated_at"
+const jobColumns = "id, meeting_id, status, stage, attempt, transient_failures, provider_wait_failures, reason_code, reason, next_attempt_at, claim_id::text, locked_by, locked_at, lease_expires_at, heartbeat_at, created_at, updated_at"
 
 func scanJob(row pgx.Row) (domain.ProcessingJob, error) {
 	var job domain.ProcessingJob
@@ -130,6 +149,7 @@ func scanJob(row pgx.Row) (domain.ProcessingJob, error) {
 		&job.ReasonCode,
 		&job.Reason,
 		&job.NextAttemptAt,
+		&job.ClaimID,
 		&job.LockedBy,
 		&job.LockedAt,
 		&job.LeaseExpiresAt,
@@ -140,15 +160,15 @@ func scanJob(row pgx.Row) (domain.ProcessingJob, error) {
 	return job, err
 }
 
-func (s *JobStore) Finish(ctx context.Context, jobID int64, workerID string, status domain.JobStatus, stage domain.JobStage, reasonCode, reason *string, now time.Time) error {
+func (s *JobStore) Finish(ctx context.Context, claimed domain.ProcessingJob, status domain.JobStatus, stage domain.JobStage, reasonCode, reason *string, now time.Time) error {
 	result, err := s.pool.Exec(ctx,
 		`UPDATE processing_jobs
 		SET status = $3, stage = $4, reason_code = $5, reason = $6, next_attempt_at = NULL,
-			locked_by = NULL, locked_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
+			claim_id = NULL, locked_by = NULL, locked_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL,
 			transient_failures = 0, provider_wait_failures = 0, updated_at = $7
-		WHERE id = $1 AND locked_by = $2 AND status = 'running'`,
-		jobID,
-		workerID,
+		WHERE id = $1 AND claim_id = $2::uuid AND status = 'running'`,
+		claimed.ID,
+		claimed.ClaimID,
 		status,
 		stage,
 		reasonCode,

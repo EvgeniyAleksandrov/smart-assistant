@@ -68,13 +68,13 @@ func (s *JobStore) PipelineState(ctx context.Context, jobID int64) (domain.Pipel
 	return state, nil
 }
 
-func (s *JobStore) SaveNormalized(ctx context.Context, jobID int64, artifact ports.AudioArtifact, info ports.MediaInfo) error {
+func (s *JobStore) SaveNormalized(ctx context.Context, claimed domain.ProcessingJob, artifact ports.AudioArtifact, info ports.MediaInfo) error {
 	return WithTransaction(ctx, s.pool, func(tx pgx.Tx) error {
-		var meetingID int64
-		if err := tx.QueryRow(ctx, "SELECT meeting_id FROM processing_jobs WHERE id = $1", jobID).Scan(&meetingID); err != nil {
+		meetingID, err := lockClaimedJob(ctx, tx, claimed)
+		if err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx,
+		_, err = tx.Exec(ctx,
 			`INSERT INTO audio_assets (meeting_id, kind, path, size, container, codec, track_count, duration_seconds)
 			VALUES ($1, 'normalized', $2, $3, $4, $5, $6, $7)
 			ON CONFLICT (meeting_id, kind) DO UPDATE SET path = EXCLUDED.path,
@@ -92,34 +92,46 @@ func (s *JobStore) SaveNormalized(ctx context.Context, jobID int64, artifact por
 	})
 }
 
-func (s *JobStore) SaveTranscription(ctx context.Context, jobID int64, transcription domain.Transcription) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO transcriptions (meeting_id, text, language, provider, model, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (meeting_id) DO UPDATE SET text = EXCLUDED.text,
-			language = EXCLUDED.language, provider = EXCLUDED.provider,
-			model = EXCLUDED.model, created_at = EXCLUDED.created_at`,
-		transcription.MeetingID,
-		transcription.Text,
-		transcription.Language,
-		transcription.Provider,
-		transcription.Model,
-		transcription.CreatedAt,
-	)
-	return err
+func (s *JobStore) SaveTranscription(ctx context.Context, claimed domain.ProcessingJob, transcription domain.Transcription) error {
+	return WithTransaction(ctx, s.pool, func(tx pgx.Tx) error {
+		meetingID, err := lockClaimedJob(ctx, tx, claimed)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx,
+			`INSERT INTO transcriptions (meeting_id, text, language, provider, model, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6)
+			ON CONFLICT (meeting_id) DO UPDATE SET text = EXCLUDED.text,
+				language = EXCLUDED.language, provider = EXCLUDED.provider,
+				model = EXCLUDED.model, created_at = EXCLUDED.created_at`,
+			meetingID,
+			transcription.Text,
+			transcription.Language,
+			transcription.Provider,
+			transcription.Model,
+			transcription.CreatedAt,
+		)
+		return err
+	})
 }
 
-func (s *JobStore) SaveSummary(ctx context.Context, _ int64, summary domain.Summary) error {
-	_, err := s.pool.Exec(ctx,
-		`INSERT INTO summaries (meeting_id, text, provider, model, created_at)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (meeting_id) DO UPDATE SET text = EXCLUDED.text,
-			provider = EXCLUDED.provider, model = EXCLUDED.model, created_at = EXCLUDED.created_at`,
-		summary.MeetingID,
-		summary.Text,
-		summary.Provider,
-		summary.Model,
-		summary.CreatedAt,
-	)
-	return err
+func (s *JobStore) SaveSummary(ctx context.Context, claimed domain.ProcessingJob, summary domain.Summary) error {
+	return WithTransaction(ctx, s.pool, func(tx pgx.Tx) error {
+		meetingID, err := lockClaimedJob(ctx, tx, claimed)
+		if err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx,
+			`INSERT INTO summaries (meeting_id, text, provider, model, created_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (meeting_id) DO UPDATE SET text = EXCLUDED.text,
+				provider = EXCLUDED.provider, model = EXCLUDED.model, created_at = EXCLUDED.created_at`,
+			meetingID,
+			summary.Text,
+			summary.Provider,
+			summary.Model,
+			summary.CreatedAt,
+		)
+		return err
+	})
 }

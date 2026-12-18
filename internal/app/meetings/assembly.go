@@ -20,10 +20,6 @@ func (s *UploadService) CompleteUpload(ctx context.Context, ownerID, uploadID in
 		logMeetingStoreError(ctx, "complete_upload")
 		return domain.CompletionResult{}, fmt.Errorf("complete upload: %w", err)
 	}
-	select {
-	case s.assemblyQueue <- result:
-	default:
-	}
 	logging.FromContext(ctx).Info("upload completed",
 		zap.String("component", "upload"),
 		zap.Int64("owner_id", ownerID),
@@ -35,28 +31,7 @@ func (s *UploadService) CompleteUpload(ctx context.Context, ownerID, uploadID in
 	return result, nil
 }
 
-func (s *UploadService) RunAssemblies(ctx context.Context) {
-	logging.FromContext(ctx).Info("assembly worker started", zap.String("component", "upload"))
-	defer logging.FromContext(ctx).Info("assembly worker stopped", zap.String("component", "upload"))
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case result := <-s.assemblyQueue:
-			if err := s.ProcessAssembly(ctx, result); err != nil && ctx.Err() == nil {
-				logging.FromContext(ctx).Error("assembly attempt failed",
-					zap.String("component", "upload"),
-					zap.Int64("upload_id", result.Upload.ID),
-					zap.Int64("meeting_id", result.Meeting.ID),
-					zap.Int64("job_id", result.Job.ID),
-					zap.String("reason_code", "assembly_failed"),
-				)
-			}
-		}
-	}
-}
-
-func (s *UploadService) ProcessAssembly(ctx context.Context, result domain.CompletionResult) error {
+func (s *UploadService) ProcessAssembly(ctx context.Context, job domain.ProcessingJob, result domain.CompletionResult) error {
 	artifact, err := s.storage.Assemble(
 		ctx,
 		result.Upload.ID,
@@ -68,7 +43,7 @@ func (s *UploadService) ProcessAssembly(ctx context.Context, result domain.Compl
 	if err != nil {
 		return err
 	}
-	if err := s.store.RecordAssembly(ctx, result, artifact); err != nil {
+	if err := s.store.RecordAssembly(ctx, job, result, artifact); err != nil {
 		logMeetingStoreError(ctx, "record_assembly")
 		return fmt.Errorf("record assembly: %w", err)
 	}

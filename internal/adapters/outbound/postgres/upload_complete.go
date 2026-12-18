@@ -145,27 +145,31 @@ func completionResult(ctx context.Context, tx pgx.Tx, session domain.UploadSessi
 	return result, nil
 }
 
-func (s *UploadStore) RecordAssembly(ctx context.Context, result domain.CompletionResult, artifact ports.AudioArtifact) error {
+func (s *UploadStore) RecordAssembly(ctx context.Context, claimed domain.ProcessingJob, result domain.CompletionResult, artifact ports.AudioArtifact) error {
 	return WithTransaction(ctx, s.pool, func(tx pgx.Tx) error {
+		meetingID, err := lockClaimedJob(ctx, tx, claimed)
+		if err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO audio_assets (meeting_id, kind, path, size, checksum_sha256)
 			VALUES ($1, 'original', $2, $3, $4)
 			ON CONFLICT (meeting_id, kind) DO UPDATE
 			SET path = EXCLUDED.path, size = EXCLUDED.size, checksum_sha256 = EXCLUDED.checksum_sha256`,
-			result.Meeting.ID,
+			meetingID,
 			artifact.Path,
 			artifact.Size,
 			artifact.SHA256,
 		); err != nil {
 			return err
 		}
-		_, err := tx.Exec(ctx,
+		_, err = tx.Exec(ctx,
 			`UPDATE processing_jobs
 			SET status = 'queued', stage = 'normalizing', transient_failures = 0, provider_wait_failures = 0,
-				reason_code = NULL, reason = NULL, next_attempt_at = NULL,
+				reason_code = NULL, reason = NULL, next_attempt_at = NULL, claim_id = NULL,
 				locked_by = NULL, locked_at = NULL, lease_expires_at = NULL, heartbeat_at = NULL, updated_at = $2
-			WHERE id = $1 AND status <> 'failed'`,
-			result.Job.ID,
+			WHERE id = $1`,
+			claimed.ID,
 			time.Now(),
 		)
 		return err

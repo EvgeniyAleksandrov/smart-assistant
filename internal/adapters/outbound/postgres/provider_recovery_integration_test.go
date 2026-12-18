@@ -211,7 +211,7 @@ func TestProviderRecoveryWithoutManualRetry(t *testing.T) {
 
 type pipelineAssemblyStub struct{}
 
-func (pipelineAssemblyStub) ProcessAssembly(context.Context, domain.CompletionResult) error {
+func (pipelineAssemblyStub) ProcessAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult) error {
 	return nil
 }
 

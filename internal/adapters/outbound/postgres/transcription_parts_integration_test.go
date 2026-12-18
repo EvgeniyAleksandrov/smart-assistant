@@ -4,10 +4,12 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/postgres"
+	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/processing"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/domain"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -47,6 +49,7 @@ func TestTranscriptionPartsResumeAndAtomicCompletion(t *testing.T) {
 	}
 	defer pool.Close()
 	var jobID, meetingID int64
+	var claimID string
 	if err := pool.QueryRow(ctx, `
 		WITH owner AS (INSERT INTO users (login) VALUES ('parts-owner') RETURNING id),
 		upload AS (
@@ -57,22 +60,64 @@ func TestTranscriptionPartsResumeAndAtomicCompletion(t *testing.T) {
 			INSERT INTO meetings (owner_id, upload_id, name, original_file_name)
 			SELECT owner.id, upload.id, 'meeting.wav', 'meeting.wav' FROM owner, upload RETURNING id
 		), job AS (
-			INSERT INTO processing_jobs (meeting_id, status, stage, transient_failures, provider_wait_failures, locked_by, locked_at, lease_expires_at, heartbeat_at)
-			SELECT id, 'running', 'transcribing', 3, 2, 'worker', now(), now() + interval '1 hour', now() FROM meeting RETURNING id, meeting_id
-		) SELECT id, meeting_id FROM job`,
-	).Scan(&jobID, &meetingID); err != nil {
+			INSERT INTO processing_jobs (meeting_id, status, stage, transient_failures, provider_wait_failures, claim_id, locked_by, locked_at, lease_expires_at, heartbeat_at)
+			SELECT id, 'running', 'transcribing', 3, 2, gen_random_uuid(), 'worker', now(), now() + interval '1 hour', now() FROM meeting RETURNING id, meeting_id, claim_id::text
+		) SELECT id, meeting_id, claim_id FROM job`,
+	).Scan(&jobID, &meetingID, &claimID); err != nil {
 		t.Fatal(err)
 	}
 	store := postgres.NewJobStore(pool)
+	claimed := domain.ProcessingJob{ID: jobID, MeetingID: meetingID, ClaimID: &claimID}
 	parts := []domain.TranscriptionPart{
 		{JobID: jobID, PartNumber: 2, StartSeconds: 60, EndSeconds: 120, Path: "/tmp/part-2.wav"},
 		{JobID: jobID, PartNumber: 1, StartSeconds: 0, EndSeconds: 60, Path: "/tmp/part-1.wav"},
 		{JobID: jobID, PartNumber: 3, StartSeconds: 120, EndSeconds: 180, Path: "/tmp/part-3.wav"},
 	}
-	if err := store.RegisterTranscriptionParts(ctx, parts); err != nil {
+	stale := claimed
+	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", jobID); err != nil {
+		t.Fatalf("expire transcription lease: %v", err)
+	}
+	dispatcher := processing.NewDispatcher(store, time.Minute)
+	current, err := dispatcher.Claim(ctx, "worker")
+	if err != nil {
+		t.Fatalf("reclaim transcription job: %v", err)
+	}
+	claimed = current
+	if err := store.RegisterTranscriptionParts(ctx, stale, parts); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale RegisterTranscriptionParts() error = %v, want ErrJobUnavailable", err)
+	}
+	staleText := "stale"
+	stalePart := parts[0]
+	stalePart.Text = &staleText
+	stalePart.Language = "ru"
+	stalePart.Provider = "stale"
+	stalePart.Model = "stale"
+	if err := store.SaveTranscriptionPart(ctx, stale, stalePart); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale SaveTranscriptionPart() error = %v, want ErrJobUnavailable", err)
+	}
+	if err := store.CompleteTranscription(ctx, stale); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale CompleteTranscription() error = %v, want ErrJobUnavailable", err)
+	}
+	if err := store.SaveTranscription(ctx, stale, domain.Transcription{MeetingID: meetingID, Text: staleText}); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Errorf("stale SaveTranscription() error = %v, want ErrJobUnavailable", err)
+	}
+	var stalePartCount, staleTranscriptionCount, transientFailures, providerWaitFailures int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM transcription_parts WHERE job_id = $1", jobID).Scan(&stalePartCount); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteTranscription(ctx, jobID); err == nil {
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM transcriptions WHERE meeting_id = $1", meetingID).Scan(&staleTranscriptionCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT transient_failures, provider_wait_failures FROM processing_jobs WHERE id = $1", jobID).Scan(&transientFailures, &providerWaitFailures); err != nil {
+		t.Fatal(err)
+	}
+	if stalePartCount != 0 || staleTranscriptionCount != 0 || transientFailures != 3 || providerWaitFailures != 2 {
+		t.Errorf("stale transcription writes: parts=%d texts=%d failures=%d/%d", stalePartCount, staleTranscriptionCount, transientFailures, providerWaitFailures)
+	}
+	if err := store.RegisterTranscriptionParts(ctx, claimed, parts); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CompleteTranscription(ctx, claimed); err == nil {
 		t.Fatal("CompleteTranscription() succeeded with pending parts")
 	}
 	var transcriptionCount int
@@ -92,26 +137,25 @@ func TestTranscriptionPartsResumeAndAtomicCompletion(t *testing.T) {
 		loaded[index].Language = "ru"
 		loaded[index].Provider = "whispercpp"
 		loaded[index].Model = "small"
-		if err := store.SaveTranscriptionPart(ctx, loaded[index]); err != nil {
+		if err := store.SaveTranscriptionPart(ctx, claimed, loaded[index]); err != nil {
 			t.Fatal(err)
 		}
 		if index == 0 {
-			if err := store.SaveTranscriptionPart(ctx, loaded[index]); err != nil {
+			if err := store.SaveTranscriptionPart(ctx, claimed, loaded[index]); err != nil {
 				t.Fatalf("idempotent part save: %v", err)
 			}
 		}
 	}
-	var transientFailures, providerWaitFailures int
 	if err := pool.QueryRow(ctx, "SELECT transient_failures, provider_wait_failures FROM processing_jobs WHERE id = $1", jobID).Scan(&transientFailures, &providerWaitFailures); err != nil {
 		t.Fatal(err)
 	}
 	if transientFailures != 0 || providerWaitFailures != 0 {
 		t.Errorf("retry counters = %d/%d, want reset", transientFailures, providerWaitFailures)
 	}
-	if err := store.CompleteTranscription(ctx, jobID); err != nil {
+	if err := store.CompleteTranscription(ctx, claimed); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CompleteTranscription(ctx, jobID); err != nil {
+	if err := store.CompleteTranscription(ctx, claimed); err != nil {
 		t.Fatalf("repeated completion: %v", err)
 	}
 	var text, language, provider, model string
@@ -130,7 +174,7 @@ func TestTranscriptionPartsResumeAndAtomicCompletion(t *testing.T) {
 	if status != domain.JobRunning || stage != domain.StageTranscribing || lockedBy == nil || *lockedBy != "worker" {
 		t.Errorf("CompleteTranscription changed job transition: %s/%s locked_by=%v", status, stage, lockedBy)
 	}
-	if err := store.Release(ctx, jobID, "worker", domain.JobQueued, domain.StageSummarizing, nil, nil, nil, time.Now()); err != nil {
+	if err := store.Release(ctx, claimed, domain.JobQueued, domain.StageSummarizing, nil, nil, nil, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	var lockedAt, leaseExpiresAt, heartbeatAt *time.Time

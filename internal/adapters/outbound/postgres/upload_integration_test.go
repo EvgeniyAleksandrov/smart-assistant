@@ -17,6 +17,7 @@ import (
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/localaudio"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/postgres"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/meetings"
+	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/processing"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/domain"
 	"github.com/testcontainers/testcontainers-go"
 	tcpostgres "github.com/testcontainers/testcontainers-go/modules/postgres"
@@ -146,41 +147,51 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 			t.Fatalf("PutPart(%d) error = %v", part.number, err)
 		}
 	}
-	assemblyCtx, stopAssemblies := context.WithCancel(ctx)
-	assemblyDone := make(chan struct{})
-	go func() {
-		defer close(assemblyDone)
-		service.RunAssemblies(assemblyCtx)
-	}()
 	completed, err := service.CompleteUpload(ctx, ownerID, created.ID, "complete-key")
 	if err != nil {
 		t.Fatalf("CompleteUpload() error = %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var stage domain.JobStage
-		if err := pool.QueryRow(ctx, "SELECT stage FROM processing_jobs WHERE id = $1", completed.Job.ID).Scan(&stage); err != nil {
-			t.Fatalf("query processing stage: %v", err)
-		}
-		if stage == domain.StageNormalizing {
-			break
-		}
-		if stage == domain.StageFailed || time.Now().After(deadline) {
-			t.Fatalf("assembly did not complete, stage = %s", stage)
-		}
-		time.Sleep(10 * time.Millisecond)
+	dispatcher := processing.NewDispatcher(postgres.NewJobStore(pool), time.Minute)
+	claimed, err := dispatcher.Claim(ctx, "assembly-worker")
+	if err != nil {
+		t.Fatalf("Claim() error = %v", err)
 	}
-	for {
-		if _, err := os.Stat(part.Path); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("assembled upload parts were not deleted")
-		}
-		time.Sleep(10 * time.Millisecond)
+	if claimed.ID != completed.Job.ID {
+		t.Fatalf("claimed job ID = %d, want %d", claimed.ID, completed.Job.ID)
 	}
-	stopAssemblies()
-	<-assemblyDone
+	if _, err := pool.Exec(ctx, "UPDATE processing_jobs SET lease_expires_at = now() - interval '1 second' WHERE id = $1", claimed.ID); err != nil {
+		t.Fatalf("expire assembly lease: %v", err)
+	}
+	reclaimed, err := dispatcher.Claim(ctx, "assembly-worker")
+	if err != nil {
+		t.Fatalf("reclaim Claim() error = %v", err)
+	}
+	if err := service.ProcessAssembly(ctx, claimed, completed); !errors.Is(err, domain.ErrJobUnavailable) {
+		t.Fatalf("stale ProcessAssembly() error = %v, want ErrJobUnavailable", err)
+	}
+	var assetCount int
+	if err := pool.QueryRow(ctx, "SELECT count(*) FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'", completed.Meeting.ID).Scan(&assetCount); err != nil {
+		t.Fatalf("query stale assembly asset: %v", err)
+	}
+	var stage domain.JobStage
+	if err := pool.QueryRow(ctx, "SELECT stage FROM processing_jobs WHERE id = $1", completed.Job.ID).Scan(&stage); err != nil {
+		t.Fatalf("query stale assembly stage: %v", err)
+	}
+	if stage != domain.StageAssembling || assetCount != 0 {
+		t.Errorf("stale assembly committed state: stage=%s assets=%d", stage, assetCount)
+	}
+	if err := service.ProcessAssembly(ctx, reclaimed, completed); err != nil {
+		t.Fatalf("ProcessAssembly() error = %v", err)
+	}
+	if err := pool.QueryRow(ctx, "SELECT stage FROM processing_jobs WHERE id = $1", completed.Job.ID).Scan(&stage); err != nil {
+		t.Fatalf("query processing stage: %v", err)
+	}
+	if stage != domain.StageNormalizing {
+		t.Errorf("assembly stage = %s, want normalizing", stage)
+	}
+	if _, err := os.Stat(part.Path); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("assembled upload parts were not deleted: %v", err)
+	}
 	repeatedComplete, err := service.CompleteUpload(ctx, ownerID, created.ID, "complete-key")
 	if err != nil {
 		t.Fatalf("repeated CompleteUpload() error = %v", err)

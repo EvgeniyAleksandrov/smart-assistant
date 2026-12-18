@@ -52,6 +52,7 @@ type ProcessingJob struct {
 	ReasonCode           *string
 	Reason               *string
 	NextAttemptAt        *time.Time
+	ClaimID              *string
 	LockedBy             *string
 	LockedAt             *time.Time
 	LeaseExpiresAt       *time.Time
