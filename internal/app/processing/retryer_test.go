@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/ports"
@@ -90,6 +92,71 @@ func TestRetryerStopsOnCancellation(t *testing.T) {
 	if calls != 1 {
 		t.Errorf("operation calls after cancellation = %d, want 1", calls)
 	}
+}
+
+func TestRetryerRealSleeperDelay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		retryer, err := NewRetryer(time.Hour, time.Hour, 0, WithRetryRandom(func() float64 { return 1 }))
+		if err != nil {
+			t.Fatalf("NewRetryer() error = %v", err)
+		}
+		var calls atomic.Int32
+		first := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- retryer.Do(context.Background(), func(context.Context) error {
+				calls.Add(1)
+				if calls.Load() == 1 {
+					close(first)
+					return &ports.ProviderError{Kind: ports.ProviderTransient}
+				}
+				return nil
+			})
+		}()
+		<-first
+		synctest.Wait()
+		synctest.Sleep(time.Hour - time.Nanosecond)
+		synctest.Wait()
+		if calls.Load() != 1 {
+			t.Fatalf("operation calls before delay = %d, want 1", calls.Load())
+		}
+		synctest.Sleep(time.Nanosecond)
+		if err := <-done; err != nil {
+			t.Fatalf("Do() error = %v", err)
+		}
+		if calls.Load() != 2 {
+			t.Errorf("operation calls after delay = %d, want 2", calls.Load())
+		}
+	})
+}
+
+func TestRetryerRealSleeperCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		retryer, err := NewRetryer(time.Hour, time.Hour, 0, WithRetryRandom(func() float64 { return 1 }))
+		if err != nil {
+			t.Fatalf("NewRetryer() error = %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var calls atomic.Int32
+		first := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- retryer.Do(ctx, func(context.Context) error {
+				calls.Add(1)
+				close(first)
+				return &ports.ProviderError{Kind: ports.ProviderTransient}
+			})
+		}()
+		<-first
+		synctest.Wait()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Do() error = %v, want context.Canceled", err)
+		}
+		if calls.Load() != 1 {
+			t.Errorf("operation calls after cancellation = %d, want 1", calls.Load())
+		}
+	})
 }
 
 func newTestRetryer(t *testing.T, initial, maximum time.Duration, attempts int) *Retryer {

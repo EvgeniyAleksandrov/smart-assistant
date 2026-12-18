@@ -272,8 +272,8 @@ func (s *uploadTestStore) CompleteUpload(context.Context, int64, int64, string, 
 	return domain.CompletionResult{}, nil
 }
 
-func (s *uploadTestStore) RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) error {
-	return nil
+func (s *uploadTestStore) RecordAssembly(_ context.Context, _ domain.ProcessingJob, _ domain.CompletionResult, artifact ports.AudioArtifact) (ports.AudioArtifact, bool, error) {
+	return artifact, true, nil
 }
 
 func (s *uploadTestStore) ExpireUploads(context.Context, time.Time) ([]domain.UploadSession, error) {

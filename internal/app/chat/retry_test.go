@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/llmmock"
@@ -15,116 +16,115 @@ import (
 )
 
 func TestRetryAfterReleasesWorkerAndRecovers(t *testing.T) {
-	clock := &controlledClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := memorychat.New(memorychat.WithClock(clock.Now))
-	gate := &recordingProviderGate{}
-	retryer, err := processing.NewRetryer(10*time.Millisecond, time.Second, 0, processing.WithRetryRandom(func() float64 { return 1 }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	llm := llmmock.New(
-		llmmock.Scenario{Err: &ports.ProviderError{Kind: ports.ProviderUnavailable, RetryAfter: 100 * time.Millisecond}},
-		llmmock.Scenario{Result: ports.TextResult{Text: "recovered"}},
-	)
-	service, err := chat.NewService(store, staticContextBuilder{}, llm, time.Second,
-		chat.WithClock(clock.Now), chat.WithRetryer(retryer), chat.WithProviderGate("mock", gate))
-	if err != nil {
-		t.Fatal(err)
-	}
-	first := submitChat(t, service)
-	second := submitChat(t, service)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := runChatWorkers(t, ctx, cancel, service, 1)
+	synctest.Test(t, func(t *testing.T) {
+		store := memorychat.New()
+		gate := &recordingProviderGate{}
+		retryer, err := processing.NewRetryer(10*time.Millisecond, time.Second, 0, processing.WithRetryRandom(func() float64 { return 1 }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		llm := llmmock.New(
+			llmmock.Scenario{Err: &ports.ProviderError{Kind: ports.ProviderUnavailable, RetryAfter: 100 * time.Millisecond}},
+			llmmock.Scenario{Result: ports.TextResult{Text: "recovered"}},
+		)
+		service, err := chat.NewService(store, staticContextBuilder{}, llm, time.Second,
+			chat.WithClock(time.Now), chat.WithRetryer(retryer), chat.WithProviderGate("mock", gate))
+		if err != nil {
+			t.Fatal(err)
+		}
+		first := submitChat(t, service)
+		second := submitChat(t, service)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := service.RunWorkers(ctx, 1, time.Millisecond); err != nil {
+				t.Errorf("RunWorkers() error = %v", err)
+			}
+		}()
 
-	waiting := waitForEitherChatStatus(t, store, first.ID, second.ID, domain.ChatWaiting)
-	otherID := first.ID
-	if waiting.ID == first.ID {
-		otherID = second.ID
-	}
-	if waiting.ProviderWaitFailures != 1 || waiting.NextAttemptAt == nil {
-		t.Fatalf("waiting request = %+v", waiting)
-	}
-	if waiting.Reason != nil {
-		t.Errorf("waiting reason = %q, want empty", *waiting.Reason)
-	}
-	if delay := waiting.NextAttemptAt.Sub(clock.Now()); delay != 100*time.Millisecond {
-		t.Errorf("retry delay = %s, want Retry-After lower bound 100ms", delay)
-	}
-	if gate.blockedUntil == nil || !gate.blockedUntil.Equal(*waiting.NextAttemptAt) {
-		t.Errorf("provider blocked until %v, want %v", gate.blockedUntil, waiting.NextAttemptAt)
-	}
-	other := waitForChatStatus(t, store, otherID, domain.ChatCompleted)
-	if other.Answer != "recovered" {
-		t.Errorf("other request answer = %q", other.Answer)
-	}
-	if current, _ := store.Get(context.Background(), 7, waiting.ID); current.Status != domain.ChatWaiting {
-		t.Errorf("waiting request was retried before nextAttemptAt: %+v", current)
-	}
-
-	clock.Advance(100 * time.Millisecond)
-	recovered := waitForChatStatus(t, store, waiting.ID, domain.ChatCompleted)
-	if recovered.Attempt != 2 || recovered.TransientFailures != 0 || recovered.ProviderWaitFailures != 0 {
-		t.Errorf("recovered request = %+v", recovered)
-	}
-	cancel()
-	<-done
+		waiting := waitForEitherChatStatus(t, store, first.ID, second.ID, domain.ChatWaiting)
+		otherID := first.ID
+		if waiting.ID == first.ID {
+			otherID = second.ID
+		}
+		if waiting.ProviderWaitFailures != 1 || waiting.NextAttemptAt == nil {
+			t.Fatalf("waiting request = %+v", waiting)
+		}
+		if waiting.Reason != nil {
+			t.Errorf("waiting reason = %q, want empty", *waiting.Reason)
+		}
+		if delay := waiting.NextAttemptAt.Sub(waiting.UpdatedAt); delay != 100*time.Millisecond {
+			t.Errorf("retry delay = %s, want Retry-After lower bound 100ms", delay)
+		}
+		if gate.blockedUntil == nil || !gate.blockedUntil.Equal(*waiting.NextAttemptAt) {
+			t.Errorf("provider blocked until %v, want %v", gate.blockedUntil, waiting.NextAttemptAt)
+		}
+		other := waitForChatStatus(t, store, otherID, domain.ChatCompleted)
+		if other.Answer != "recovered" {
+			t.Errorf("other request answer = %q", other.Answer)
+		}
+		remaining := time.Until(*waiting.NextAttemptAt)
+		synctest.Sleep(remaining - time.Nanosecond)
+		synctest.Wait()
+		if current, _ := store.Get(context.Background(), 7, waiting.ID); current.Status != domain.ChatWaiting {
+			t.Errorf("waiting request was retried before nextAttemptAt: %+v", current)
+		}
+		synctest.Sleep(time.Nanosecond)
+		recovered := waitForChatStatus(t, store, waiting.ID, domain.ChatCompleted)
+		if recovered.Attempt != 2 || recovered.TransientFailures != 0 || recovered.ProviderWaitFailures != 0 {
+			t.Errorf("recovered request = %+v", recovered)
+		}
+		cancel()
+		<-done
+	})
 }
 
 func TestRetryBackoffGrowsWithoutAttemptLimit(t *testing.T) {
-	clock := &controlledClock{now: time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)}
-	store := memorychat.New(memorychat.WithClock(clock.Now))
-	retryer, err := processing.NewRetryer(10*time.Millisecond, time.Second, 0, processing.WithRetryRandom(func() float64 { return 1 }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	llm := llmmock.New(
-		llmmock.Scenario{Err: &ports.ProviderError{Kind: ports.ProviderTransient}},
-		llmmock.Scenario{Err: &ports.ProviderError{Kind: ports.ProviderTransient}},
-		llmmock.Scenario{Result: ports.TextResult{Text: "third attempt"}},
-	)
-	service, err := chat.NewService(store, staticContextBuilder{}, llm, time.Second, chat.WithClock(clock.Now), chat.WithRetryer(retryer))
-	if err != nil {
-		t.Fatal(err)
-	}
-	request := submitChat(t, service)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := runChatWorkers(t, ctx, cancel, service, 1)
+	synctest.Test(t, func(t *testing.T) {
+		store := memorychat.New()
+		retryer, err := processing.NewRetryer(10*time.Millisecond, time.Second, 0, processing.WithRetryRandom(func() float64 { return 1 }))
+		if err != nil {
+			t.Fatal(err)
+		}
+		llm := llmmock.New(
+			llmmock.Scenario{Err: &ports.ProviderError{Kind: ports.ProviderTransient}},
+			llmmock.Scenario{Err: &ports.ProviderError{Kind: ports.ProviderTransient}},
+			llmmock.Scenario{Result: ports.TextResult{Text: "third attempt"}},
+		)
+		service, err := chat.NewService(store, staticContextBuilder{}, llm, time.Second, chat.WithClock(time.Now), chat.WithRetryer(retryer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := submitChat(t, service)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := service.RunWorkers(ctx, 1, time.Millisecond); err != nil {
+				t.Errorf("RunWorkers() error = %v", err)
+			}
+		}()
 
-	waitForChatFailures(t, store, request.ID, 1)
-	first, _ := store.Get(context.Background(), 7, request.ID)
-	if first.NextAttemptAt == nil || first.NextAttemptAt.Sub(clock.Now()) != 10*time.Millisecond {
-		t.Errorf("first backoff = %v", first.NextAttemptAt)
-	}
-	clock.Advance(10 * time.Millisecond)
-	waitForChatFailures(t, store, request.ID, 2)
-	second, _ := store.Get(context.Background(), 7, request.ID)
-	if second.NextAttemptAt == nil || second.NextAttemptAt.Sub(clock.Now()) != 20*time.Millisecond {
-		t.Errorf("second backoff = %v, want 20ms", second.NextAttemptAt)
-	}
-	clock.Advance(20 * time.Millisecond)
-	completed := waitForChatStatus(t, store, request.ID, domain.ChatCompleted)
-	if completed.Answer != "third attempt" || completed.Attempt != 3 {
-		t.Errorf("completed request = %+v", completed)
-	}
-	cancel()
-	<-done
-}
-
-type controlledClock struct {
-	mu  sync.Mutex
-	now time.Time
-}
-
-func (c *controlledClock) Now() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.now
-}
-
-func (c *controlledClock) Advance(delay time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.now = c.now.Add(delay)
+		waitForChatFailures(t, store, request.ID, 1)
+		first, _ := store.Get(context.Background(), 7, request.ID)
+		if first.NextAttemptAt == nil || first.NextAttemptAt.Sub(first.UpdatedAt) != 10*time.Millisecond {
+			t.Errorf("first backoff = %v, want 10ms", first.NextAttemptAt)
+		}
+		synctest.Sleep(time.Until(*first.NextAttemptAt))
+		waitForChatFailures(t, store, request.ID, 2)
+		second, _ := store.Get(context.Background(), 7, request.ID)
+		if second.NextAttemptAt == nil || second.NextAttemptAt.Sub(second.UpdatedAt) != 20*time.Millisecond {
+			t.Errorf("second backoff = %v, want 20ms", second.NextAttemptAt)
+		}
+		synctest.Sleep(time.Until(*second.NextAttemptAt))
+		completed := waitForChatStatus(t, store, request.ID, domain.ChatCompleted)
+		if completed.Answer != "third attempt" || completed.Attempt != 3 {
+			t.Errorf("completed request = %+v", completed)
+		}
+		cancel()
+		<-done
+	})
 }
 
 type recordingProviderGate struct {

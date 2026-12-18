@@ -14,10 +14,12 @@ import (
 
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/ports"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/domain"
+	"github.com/google/uuid"
 )
 
 type Storage struct {
-	root string
+	root     *os.Root
+	rootPath string
 }
 
 func NewStorage(root string) (*Storage, error) {
@@ -28,7 +30,15 @@ func NewStorage(root string) (*Storage, error) {
 	if err := os.MkdirAll(absoluteRoot, 0o750); err != nil {
 		return nil, fmt.Errorf("create audio storage root: %w", err)
 	}
-	return &Storage{root: absoluteRoot}, nil
+	openedRoot, err := os.OpenRoot(absoluteRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open audio storage root: %w", err)
+	}
+	return &Storage{root: openedRoot, rootPath: absoluteRoot}, nil
+}
+
+func (s *Storage) Close() error {
+	return s.root.Close()
 }
 
 func (s *Storage) WritePart(ctx context.Context, uploadID int64, partNumber int, source io.Reader, expectedBytes int64) (ports.AudioArtifact, error) {
@@ -39,19 +49,19 @@ func (s *Storage) WritePart(ctx context.Context, uploadID int64, partNumber int,
 	if err != nil {
 		return ports.AudioArtifact{}, err
 	}
-	if err := os.MkdirAll(directory, 0o750); err != nil {
+	if err := s.mkdirAll(directory); err != nil {
 		return ports.AudioArtifact{}, fmt.Errorf("create part directory: %w", err)
 	}
-	file, err := os.CreateTemp(directory, strconv.Itoa(partNumber)+"-*.part")
+	file, temporaryPath, err := s.createUniqueFile(directory, ".part-", ".tmp")
 	if err != nil {
 		return ports.AudioArtifact{}, fmt.Errorf("create temporary part: %w", err)
 	}
-	temporaryPath := file.Name()
+	finalPath := filepath.Join(directory, strconv.Itoa(partNumber)+"-"+uuid.NewString()+".part")
 	committed := false
 	defer func() {
 		file.Close()
 		if !committed {
-			os.Remove(temporaryPath)
+			s.root.Remove(temporaryPath)
 		}
 	}()
 
@@ -67,40 +77,40 @@ func (s *Storage) WritePart(ctx context.Context, uploadID int64, partNumber int,
 	if written < expectedBytes {
 		return ports.AudioArtifact{}, ports.ErrUnexpectedFileSize
 	}
-	if err := file.Sync(); err != nil {
-		return ports.AudioArtifact{}, fmt.Errorf("sync part: %w", err)
-	}
-	if err := file.Close(); err != nil {
-		return ports.AudioArtifact{}, fmt.Errorf("close part: %w", err)
-	}
 	if err := ctx.Err(); err != nil {
 		return ports.AudioArtifact{}, err
 	}
+	if err := s.publishFile(file, temporaryPath, finalPath); err != nil {
+		return ports.AudioArtifact{}, fmt.Errorf("publish part: %w", err)
+	}
+	artifactPath, err := s.absolutePath(finalPath)
+	if err != nil {
+		return ports.AudioArtifact{}, err
+	}
 	committed = true
-	return ports.AudioArtifact{Path: temporaryPath, Size: written, SHA256: hash.Sum(nil)}, nil
+	return ports.AudioArtifact{Path: artifactPath, Size: written, SHA256: hash.Sum(nil)}, nil
 }
 
 func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partPaths []string, expectedSize int64, expectedSHA256 []byte) (ports.AudioArtifact, error) {
 	if uploadID <= 0 || meetingID <= 0 || len(partPaths) == 0 || expectedSize <= 0 || len(expectedSHA256) != sha256.Size {
 		return ports.AudioArtifact{}, fmt.Errorf("invalid assembly parameters")
 	}
-	path, err := s.safePath("meetings", strconv.FormatInt(meetingID, 10), "original.audio")
+	path, err := s.safePath("meetings", strconv.FormatInt(meetingID, 10), "original-"+uuid.NewString()+".audio")
 	if err != nil {
 		return ports.AudioArtifact{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	if err := s.mkdirAll(filepath.Dir(path)); err != nil {
 		return ports.AudioArtifact{}, fmt.Errorf("create meeting directory: %w", err)
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".assembly-*")
+	file, temporaryPath, err := s.createUniqueFile(filepath.Dir(path), ".assembly-", ".tmp")
 	if err != nil {
 		return ports.AudioArtifact{}, fmt.Errorf("create temporary assembly: %w", err)
 	}
-	temporaryPath := file.Name()
 	committed := false
 	defer func() {
 		file.Close()
 		if !committed {
-			os.Remove(temporaryPath)
+			s.root.Remove(temporaryPath)
 		}
 	}()
 	hash := sha256.New()
@@ -112,7 +122,7 @@ func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partP
 		if err != nil {
 			return ports.AudioArtifact{}, err
 		}
-		part, err := os.Open(partPath)
+		part, err := s.root.Open(partPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return ports.AudioArtifact{}, fmt.Errorf("%w: part %d", domain.ErrSourceMissing, partNumber)
@@ -132,17 +142,15 @@ func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partP
 	if written != expectedSize || !bytes.Equal(hash.Sum(nil), expectedSHA256) {
 		return ports.AudioArtifact{}, domain.ErrChecksumMismatch
 	}
-	if err := file.Sync(); err != nil {
-		return ports.AudioArtifact{}, fmt.Errorf("sync assembly: %w", err)
+	if err := s.publishFile(file, temporaryPath, path); err != nil {
+		return ports.AudioArtifact{}, fmt.Errorf("publish assembly: %w", err)
 	}
-	if err := file.Close(); err != nil {
-		return ports.AudioArtifact{}, fmt.Errorf("close assembly: %w", err)
-	}
-	if err := os.Rename(temporaryPath, path); err != nil {
-		return ports.AudioArtifact{}, fmt.Errorf("commit assembly: %w", err)
+	artifactPath, err := s.absolutePath(path)
+	if err != nil {
+		return ports.AudioArtifact{}, err
 	}
 	committed = true
-	return ports.AudioArtifact{Path: path, Size: written, SHA256: hash.Sum(nil)}, nil
+	return ports.AudioArtifact{Path: artifactPath, Size: written, SHA256: hash.Sum(nil)}, nil
 }
 
 func (s *Storage) DeletePart(ctx context.Context, path string) error {
@@ -153,7 +161,7 @@ func (s *Storage) DeletePart(ctx context.Context, path string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete upload part: %w", err)
 	}
 	return nil
@@ -179,7 +187,7 @@ func (s *Storage) deleteUploadPath(ctx context.Context, uploadID int64, elements
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(path); err != nil {
+	if err := s.root.RemoveAll(path); err != nil {
 		return fmt.Errorf("delete upload files: %w", err)
 	}
 	return nil
@@ -196,8 +204,75 @@ func (s *Storage) DeleteNormalized(ctx context.Context, meetingID int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := s.root.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("delete normalized WAV: %w", err)
+	}
+	return nil
+}
+
+func (s *Storage) createUniqueFile(directory, prefix, suffix string) (*os.File, string, error) {
+	for {
+		path := filepath.Join(directory, prefix+uuid.NewString()+suffix)
+		file, err := s.root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		return file, path, nil
+	}
+}
+
+func (s *Storage) mkdirAll(path string) error {
+	if path == "." {
+		return nil
+	}
+	var missing []string
+	for current := path; current != "."; current = filepath.Dir(current) {
+		if _, err := s.root.Stat(current); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, current)
+	}
+	if err := s.root.MkdirAll(path, 0o750); err != nil {
+		return err
+	}
+	for i := len(missing) - 1; i >= 0; i-- {
+		if err := s.syncDirectory(filepath.Dir(missing[i])); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Storage) syncDirectory(path string) error {
+	directory, err := s.root.Open(path)
+	if err != nil {
+		return err
+	}
+	if err := directory.Sync(); err != nil {
+		directory.Close()
+		return err
+	}
+	return directory.Close()
+}
+
+func (s *Storage) publishFile(file *os.File, temporaryPath, finalPath string) error {
+	if err := file.Sync(); err != nil {
+		return fmt.Errorf("sync file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close file: %w", err)
+	}
+	if err := s.root.Rename(temporaryPath, finalPath); err != nil {
+		return fmt.Errorf("rename file: %w", err)
+	}
+	if err := s.syncDirectory(filepath.Dir(finalPath)); err != nil {
+		_ = s.root.Remove(finalPath)
+		return fmt.Errorf("sync directory: %w", err)
 	}
 	return nil
 }
@@ -206,11 +281,11 @@ func (s *Storage) safeArtifactPath(path string) (string, error) {
 	if path == "" || !filepath.IsAbs(path) {
 		return "", fmt.Errorf("invalid audio artifact path")
 	}
-	relative, err := filepath.Rel(s.root, path)
+	relative, err := filepath.Rel(s.rootPath, path)
 	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
 		return "", fmt.Errorf("path escapes audio storage root")
 	}
-	return path, nil
+	return relative, nil
 }
 
 func (s *Storage) safePath(elements ...string) (string, error) {
@@ -219,10 +294,16 @@ func (s *Storage) safePath(elements ...string) (string, error) {
 			return "", fmt.Errorf("invalid audio storage path element")
 		}
 	}
-	parts := append([]string{s.root}, elements...)
-	path := filepath.Join(parts...)
-	relative, err := filepath.Rel(s.root, path)
-	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+	return filepath.Join(elements...), nil
+}
+
+func (s *Storage) absolutePath(relative string) (string, error) {
+	if relative == "" || filepath.IsAbs(relative) {
+		return "", fmt.Errorf("invalid relative audio storage path")
+	}
+	path := filepath.Join(s.rootPath, relative)
+	rel, err := filepath.Rel(s.rootPath, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("path escapes audio storage root")
 	}
 	return path, nil

@@ -66,6 +66,68 @@ func TestProcessAssemblyRecordsSuccessfulResult(t *testing.T) {
 	}
 }
 
+func TestProcessAssemblyDeletesCandidateAfterRejectedRecord(t *testing.T) {
+	for _, recordErr := range []error{domain.ErrJobUnavailable, domain.ErrUploadConflict} {
+		t.Run(recordErr.Error(), func(t *testing.T) {
+			store := &assemblyStore{recordErr: recordErr}
+			storage := &assemblyStorage{artifact: ports.AudioArtifact{Path: "/audio/candidate.audio", Size: 12}}
+			service := NewUploadService(store, storage, 1024, 128, time.Minute)
+			err := service.ProcessAssembly(context.Background(), assemblyCompletion().Job, assemblyCompletion())
+			if !errors.Is(err, recordErr) {
+				t.Fatalf("ProcessAssembly() error = %v, want %v", err, recordErr)
+			}
+			if len(storage.deletedPaths) != 1 || storage.deletedPaths[0] != "/audio/candidate.audio" {
+				t.Errorf("deleted candidates = %v, want only current candidate", storage.deletedPaths)
+			}
+			if storage.deleteCalls != 0 {
+				t.Errorf("source parts deleted after rejected record: %d", storage.deleteCalls)
+			}
+		})
+	}
+}
+
+func TestProcessAssemblyDeletesDuplicateCandidate(t *testing.T) {
+	store := &assemblyStore{confirmed: ports.AudioArtifact{Path: "/audio/confirmed.audio", Size: 12}}
+	storage := &assemblyStorage{artifact: ports.AudioArtifact{Path: "/audio/candidate.audio", Size: 12}}
+	service := NewUploadService(store, storage, 1024, 128, time.Minute)
+	if err := service.ProcessAssembly(context.Background(), assemblyCompletion().Job, assemblyCompletion()); err != nil {
+		t.Fatalf("ProcessAssembly() error = %v", err)
+	}
+	if len(storage.deletedPaths) != 1 || storage.deletedPaths[0] != "/audio/candidate.audio" {
+		t.Errorf("deleted candidates = %v, want only duplicate candidate", storage.deletedPaths)
+	}
+	if storage.deleteCalls != 1 {
+		t.Errorf("source cleanup calls = %d, want 1 after confirmed duplicate", storage.deleteCalls)
+	}
+}
+
+func TestProcessAssemblyIgnoresPostCommitCleanupError(t *testing.T) {
+	store := &assemblyStore{}
+	storage := &assemblyStorage{
+		artifact:       ports.AudioArtifact{Path: "/audio/confirmed.audio", Size: 12},
+		deletePartsErr: errors.New("cleanup unavailable"),
+	}
+	service := NewUploadService(store, storage, 1024, 128, time.Minute)
+	if err := service.ProcessAssembly(context.Background(), assemblyCompletion().Job, assemblyCompletion()); err != nil {
+		t.Fatalf("ProcessAssembly() returned post-commit cleanup error: %v", err)
+	}
+	if store.recordCalls != 1 || storage.deleteCalls != 1 {
+		t.Errorf("assembly calls: record=%d cleanup=%d, want one of each", store.recordCalls, storage.deleteCalls)
+	}
+}
+
+func TestProcessAssemblyPreservesCandidateAfterUnknownStoreOutcome(t *testing.T) {
+	store := &assemblyStore{recordErr: errors.New("connection lost")}
+	storage := &assemblyStorage{artifact: ports.AudioArtifact{Path: "/audio/candidate.audio", Size: 12}}
+	service := NewUploadService(store, storage, 1024, 128, time.Minute)
+	if err := service.ProcessAssembly(context.Background(), assemblyCompletion().Job, assemblyCompletion()); err == nil {
+		t.Fatal("ProcessAssembly() error = nil")
+	}
+	if len(storage.deletedPaths) != 0 || storage.deleteCalls != 0 {
+		t.Errorf("files deleted with unknown transaction outcome: candidates=%v parts=%d", storage.deletedPaths, storage.deleteCalls)
+	}
+}
+
 func assemblyCompletion() domain.CompletionResult {
 	return domain.CompletionResult{
 		Upload:  domain.UploadSession{ID: 7, PartCount: 1, FileSize: 12, ChecksumSHA256: make([]byte, 32)},
@@ -75,18 +137,21 @@ func assemblyCompletion() domain.CompletionResult {
 }
 
 type assemblyStorage struct {
-	artifact      ports.AudioArtifact
-	err           error
-	paths         []string
-	assembleCalls int
-	deleteCalls   int
+	artifact       ports.AudioArtifact
+	err            error
+	paths          []string
+	deletedPaths   []string
+	deletePartsErr error
+	assembleCalls  int
+	deleteCalls    int
 }
 
 func (s *assemblyStorage) WritePart(context.Context, int64, int, io.Reader, int64) (ports.AudioArtifact, error) {
 	return ports.AudioArtifact{}, nil
 }
 
-func (s *assemblyStorage) DeletePart(context.Context, string) error {
+func (s *assemblyStorage) DeletePart(_ context.Context, path string) error {
+	s.deletedPaths = append(s.deletedPaths, path)
 	return nil
 }
 
@@ -98,7 +163,7 @@ func (s *assemblyStorage) Assemble(_ context.Context, _, _ int64, paths []string
 
 func (s *assemblyStorage) DeleteParts(context.Context, int64) error {
 	s.deleteCalls++
-	return nil
+	return s.deletePartsErr
 }
 
 func (s *assemblyStorage) DeleteUpload(context.Context, int64) error {
@@ -111,6 +176,9 @@ func (s *assemblyStorage) DeleteNormalized(context.Context, int64) error {
 
 type assemblyStore struct {
 	completion  domain.CompletionResult
+	confirmed   ports.AudioArtifact
+	inserted    bool
+	recordErr   error
 	recordCalls int
 }
 
@@ -139,9 +207,15 @@ func (s *assemblyStore) CompleteUpload(context.Context, int64, int64, string, ti
 	return s.completion, nil
 }
 
-func (s *assemblyStore) RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) error {
+func (s *assemblyStore) RecordAssembly(_ context.Context, _ domain.ProcessingJob, _ domain.CompletionResult, artifact ports.AudioArtifact) (ports.AudioArtifact, bool, error) {
 	s.recordCalls++
-	return nil
+	if s.recordErr != nil {
+		return ports.AudioArtifact{}, false, s.recordErr
+	}
+	if s.confirmed.Path == "" {
+		return artifact, true, nil
+	}
+	return s.confirmed, s.inserted, nil
 }
 
 func (s *assemblyStore) ExpireUploads(context.Context, time.Time) ([]domain.UploadSession, error) {

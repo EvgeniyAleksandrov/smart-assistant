@@ -2,6 +2,7 @@ package meetings
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -58,17 +59,30 @@ func (s *UploadService) ProcessAssembly(ctx context.Context, job domain.Processi
 	if err != nil {
 		return err
 	}
-	if err := s.store.RecordAssembly(ctx, job, result, artifact); err != nil {
+	confirmed, inserted, err := s.store.RecordAssembly(ctx, job, result, artifact)
+	if err != nil {
+		if errors.Is(err, domain.ErrJobUnavailable) || errors.Is(err, domain.ErrUploadConflict) {
+			_ = s.storage.DeletePart(ctx, artifact.Path)
+		}
 		logMeetingStoreError(ctx, "record_assembly")
 		return fmt.Errorf("record assembly: %w", err)
 	}
-	if err := s.storage.DeleteParts(ctx, result.Upload.ID); err != nil {
-		return fmt.Errorf("delete assembled parts: %w", err)
+	if !inserted && confirmed.Path != artifact.Path {
+		_ = s.storage.DeletePart(ctx, artifact.Path)
 	}
-	logging.FromContext(ctx).Debug("upload parts deleted",
-		zap.String("component", "upload"),
-		zap.Int64("upload_id", result.Upload.ID),
-	)
+	artifact = confirmed
+	if err := s.storage.DeleteParts(ctx, result.Upload.ID); err != nil {
+		logging.FromContext(ctx).Warn("upload parts cleanup failed",
+			zap.String("component", "upload"),
+			zap.Int64("upload_id", result.Upload.ID),
+			zap.String("reason_code", "upload_cleanup_failed"),
+		)
+	} else {
+		logging.FromContext(ctx).Debug("upload parts deleted",
+			zap.String("component", "upload"),
+			zap.Int64("upload_id", result.Upload.ID),
+		)
+	}
 	logging.FromContext(ctx).Info("meeting file assembled",
 		zap.String("component", "upload"),
 		zap.Int64("upload_id", result.Upload.ID),

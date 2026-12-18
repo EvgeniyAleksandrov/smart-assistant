@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -145,22 +146,37 @@ func completionResult(ctx context.Context, tx pgx.Tx, session domain.UploadSessi
 	return result, nil
 }
 
-func (s *UploadStore) RecordAssembly(ctx context.Context, claimed domain.ProcessingJob, result domain.CompletionResult, artifact ports.AudioArtifact) error {
-	return WithTransaction(ctx, s.pool, func(tx pgx.Tx) error {
+func (s *UploadStore) RecordAssembly(ctx context.Context, claimed domain.ProcessingJob, result domain.CompletionResult, artifact ports.AudioArtifact) (ports.AudioArtifact, bool, error) {
+	var confirmed ports.AudioArtifact
+	inserted := false
+	err := WithTransaction(ctx, s.pool, func(tx pgx.Tx) error {
 		meetingID, err := lockClaimedJob(ctx, tx, claimed)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(ctx,
+		err = tx.QueryRow(ctx,
 			`INSERT INTO audio_assets (meeting_id, kind, path, size, checksum_sha256)
 			VALUES ($1, 'original', $2, $3, $4)
-			ON CONFLICT (meeting_id, kind) DO UPDATE
-			SET path = EXCLUDED.path, size = EXCLUDED.size, checksum_sha256 = EXCLUDED.checksum_sha256`,
+			ON CONFLICT (meeting_id, kind) DO NOTHING
+			RETURNING path, size, checksum_sha256`,
 			meetingID,
 			artifact.Path,
 			artifact.Size,
 			artifact.SHA256,
-		); err != nil {
+		).Scan(&confirmed.Path, &confirmed.Size, &confirmed.SHA256)
+		if err == nil {
+			inserted = true
+		} else if errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.QueryRow(ctx,
+				"SELECT path, size, checksum_sha256 FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'",
+				meetingID,
+			).Scan(&confirmed.Path, &confirmed.Size, &confirmed.SHA256); err != nil {
+				return err
+			}
+			if confirmed.Size != artifact.Size || !bytes.Equal(confirmed.SHA256, artifact.SHA256) {
+				return domain.ErrUploadConflict
+			}
+		} else {
 			return err
 		}
 		_, err = tx.Exec(ctx,
@@ -174,4 +190,8 @@ func (s *UploadStore) RecordAssembly(ctx context.Context, claimed domain.Process
 		)
 		return err
 	})
+	if err != nil {
+		return ports.AudioArtifact{}, false, fmt.Errorf("record assembly transaction: %w", err)
+	}
+	return confirmed, inserted, nil
 }

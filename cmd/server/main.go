@@ -79,6 +79,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	defer func() {
+		if err := audioStorage.Close(); err != nil {
+			logger.Error("close audio storage", zap.Error(err))
+		}
+	}()
 	uploadService := meetings.NewUploadService(
 		postgres.NewUploadStore(pool),
 		audioStorage,

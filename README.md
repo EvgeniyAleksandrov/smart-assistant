@@ -430,6 +430,8 @@ Mock-режим не выполняет внешние Speech/LLM-вызовы. 
 
 Integration-команда также выполняет unit-тесты в тех же пакетах. Обычные E2E перекрывают унаследованные из `.env` `SPEECH_PROVIDER`, `LLM_PROVIDER` и сценарии ошибок безопасными mock-значениями, поэтому реальные Speech/LLM API не вызываются. Реальный whisper.cpp используется только отдельной командой с явным opt-in.
 
+Внутри unit-категории чистые вычисления backoff/delay проверяются обычными тестами и fake sleeper, а heartbeat, timers, retry и workers используют `testing/synctest` с in-memory doubles и виртуальным временем. PostgreSQL, FFmpeg и реальные HTTP-вызовы в synctest-bubble не помещаются: они остаются в integration/E2E-сценариях с указанными выше тегами.
+
 Основные команды:
 
 | Команда | Назначение |

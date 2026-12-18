@@ -29,7 +29,7 @@ type UploadStore interface {
 	SavePart(context.Context, int64, domain.UploadPart) (domain.UploadPart, bool, error)
 	ListParts(context.Context, int64, int64) ([]domain.UploadPart, error)
 	CompleteUpload(context.Context, int64, int64, string, time.Time) (domain.CompletionResult, error)
-	RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) error
+	RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) (ports.AudioArtifact, bool, error)
 	ExpireUploads(context.Context, time.Time) ([]domain.UploadSession, error)
 }
 

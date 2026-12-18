@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/llmmock"
@@ -51,23 +52,31 @@ func TestWorkerTerminalResults(t *testing.T) {
 }
 
 func TestWorkerAttemptTimeoutRecovers(t *testing.T) {
-	llm := llmmock.New(
-		llmmock.Scenario{Delay: 200 * time.Millisecond},
-		llmmock.Scenario{Result: ports.TextResult{Text: "after timeout"}},
-	)
-	service, store := newWorkerService(t, llm, 20*time.Millisecond, chat.WithRetryer(delayRetryer(time.Millisecond)))
-	request := submitChat(t, service)
-	ctx, cancel := context.WithCancel(context.Background())
-	done := runChatWorkers(t, ctx, cancel, service, 1)
-	result := waitForChatStatus(t, store, request.ID, domain.ChatCompleted)
-	if result.Answer != "after timeout" || result.Attempt != 2 || llm.Calls() != 2 {
-		t.Errorf("result = %+v, LLM calls = %d", result, llm.Calls())
-	}
-	if ctx.Err() != nil {
-		t.Errorf("attempt timeout canceled worker context: %v", ctx.Err())
-	}
-	cancel()
-	<-done
+	synctest.Test(t, func(t *testing.T) {
+		llm := llmmock.New(
+			llmmock.Scenario{Delay: 200 * time.Millisecond},
+			llmmock.Scenario{Result: ports.TextResult{Text: "after timeout"}},
+		)
+		service, store := newWorkerService(t, llm, 20*time.Millisecond, chat.WithRetryer(delayRetryer(time.Millisecond)))
+		request := submitChat(t, service)
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if err := service.RunWorkers(ctx, 1, time.Millisecond); err != nil {
+				t.Errorf("RunWorkers() error = %v", err)
+			}
+		}()
+		result := waitForChatStatus(t, store, request.ID, domain.ChatCompleted)
+		if result.Answer != "after timeout" || result.Attempt != 2 || llm.Calls() != 2 {
+			t.Errorf("result = %+v, LLM calls = %d", result, llm.Calls())
+		}
+		if ctx.Err() != nil {
+			t.Errorf("attempt timeout canceled worker context: %v", ctx.Err())
+		}
+		cancel()
+		<-done
+	})
 }
 
 func TestWorkerCountBoundsConcurrentAttempts(t *testing.T) {

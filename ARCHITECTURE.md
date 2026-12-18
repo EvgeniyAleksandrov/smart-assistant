@@ -313,14 +313,14 @@ sequenceDiagram
 
 ## 7. Файловый lifecycle
 
-1. Каждая часть пишется во временный файл, ограничивается ожидаемым размером, хешируется, синхронизируется и атомарно переименовывается.
-2. Assembly читает части по номерам, проверяет общий размер и SHA-256, затем атомарно создаёт `meetings/{id}/original.audio`.
-3. После сохранения original asset upload parts удаляются. Незавершённые expired uploads удаляются cleanup вместе с файлами.
+1. Каждая часть пишется во временный файл с ограничением ожидаемого размера и вычислением SHA-256. После `file.Sync` и закрытия она атомарно переименовывается в уникальный неизменяемый `<partNumber>-<uuid>.part`; затем синхронизируется содержащий каталог. При создании каталогов синхронизируются и их родительские directory entries. Только после этого путь подтверждается в `upload_parts`.
+2. Assembly читает упорядоченные пути подтверждённых частей из БД, проверяет общий размер и SHA-256 и по тому же temp/rename/fsync-протоколу публикует уникальный `meetings/{id}/original-{uuid}.audio`. Параллельные попытки не перезаписывают общий файл; прежние canonical paths остаются читаемыми через сохранённые значения БД.
+3. Upload parts удаляются только после успешного `RecordAssembly`. Ошибка этой post-commit очистки не отменяет переход к normalizing и повторяется reconciler. Незавершённые expired uploads удаляются cleanup вместе с файлами.
 4. FFmpeg создаёт normalized через временный файл и rename; transcription parts детерминированы для одинакового входа.
 5. Полные transcriptions/summaries сохраняются в PostgreSQL. Temporary transcription parts удаляются после сборки полного текста, normalized WAV — после финальной summary.
-6. Original audio сохраняется для lifecycle встречи. Удаление пользователя каскадно удаляет связанные DB rows, но отдельный production garbage collector для orphaned local files не реализован.
+6. Original audio сохраняется для lifecycle встречи. При старте и на каждом интервале upload cleanup reconciler повторно удаляет части completed uploads с подтверждённым original, а также неreferenced part/temp/original-candidate файлы известных шаблонов старше 24 часов. Referenced, свежие, canonical `original.audio`, normalized и неизвестные файлы такая очистка не удаляет.
 
-`localaudio.safePath` принимает только числовые/фиксированные элементы пути и запрещает абсолютные пути, separators и выход за `STORAGE_DIR`.
+`localaudio.safePath` и `safeArtifactPath` выполняют лексическую валидацию элементов и преобразуют legacy absolute paths в root-relative. Все последующие операции чтения, создания, rename и удаления выполняются через открытый `os.Root`, который ограничивает их `STORAGE_DIR`, включая разрешение symbolic links. Абсолютный `rootPath` используется только для artifact paths в БД и передачи файлов внешним процессам; root закрывается после остановки workers и cleanup.
 
 ## 8. Асинхронный chat
 

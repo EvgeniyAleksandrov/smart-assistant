@@ -48,6 +48,103 @@ func TestWritePartRejectsPathTraversal(t *testing.T) {
 	}
 }
 
+func TestArtifactPathCompatibility(t *testing.T) {
+	storage := newTestStorage(t)
+	legacyPath := filepath.Join(storage.rootPath, "uploads", "7", "parts", "1.part")
+	relative, err := storage.safeArtifactPath(legacyPath)
+	if err != nil {
+		t.Fatalf("safeArtifactPath() error = %v", err)
+	}
+	wantRelative := filepath.Join("uploads", "7", "parts", "1.part")
+	if relative != wantRelative {
+		t.Errorf("relative path = %q, want %q", relative, wantRelative)
+	}
+	absolute, err := storage.absolutePath(relative)
+	if err != nil {
+		t.Fatalf("absolutePath() error = %v", err)
+	}
+	if absolute != legacyPath {
+		t.Errorf("absolute path = %q, want legacy path %q", absolute, legacyPath)
+	}
+	outside := filepath.Join(filepath.Dir(storage.rootPath), "outside.part")
+	if _, err := storage.safeArtifactPath(outside); err == nil {
+		t.Fatal("safeArtifactPath() accepted path outside root")
+	}
+	if _, err := storage.safeArtifactPath("relative.part"); err == nil {
+		t.Fatal("safeArtifactPath() accepted relative artifact path")
+	}
+	if _, err := storage.absolutePath("../outside.part"); err == nil {
+		t.Fatal("absolutePath() accepted path traversal")
+	}
+}
+
+func TestWritePartRejectsSymlinkEscape(t *testing.T) {
+	storage := newTestStorage(t)
+	outside := t.TempDir()
+	control := filepath.Join(outside, "control.txt")
+	if err := os.WriteFile(control, []byte("unchanged"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	uploadDirectory := filepath.Join(storage.rootPath, "uploads", "7")
+	if err := os.MkdirAll(uploadDirectory, 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(uploadDirectory, "parts")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	if _, err := storage.WritePart(context.Background(), 7, 1, strings.NewReader("data"), 4); err == nil {
+		t.Fatal("WritePart() followed parts symlink outside root")
+	}
+	assertFileContent(t, control, "unchanged")
+	entries, err := os.ReadDir(outside)
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("outside directory contains %d files, want only control file", len(entries))
+	}
+}
+
+func TestAssembleRejectsSymlinkEscape(t *testing.T) {
+	storage := newTestStorage(t)
+	control := filepath.Join(t.TempDir(), "outside.part")
+	if err := os.WriteFile(control, []byte("outside"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	partsDirectory := filepath.Join(storage.rootPath, "uploads", "7", "parts")
+	if err := os.MkdirAll(partsDirectory, 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	link := filepath.Join(partsDirectory, "linked.part")
+	if err := os.Symlink(control, link); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	checksum := sha256.Sum256([]byte("outside"))
+	if _, err := storage.Assemble(context.Background(), 7, 21, []string{link}, 7, checksum[:]); err == nil {
+		t.Fatal("Assemble() followed artifact symlink outside root")
+	}
+	assertFileContent(t, control, "outside")
+}
+
+func TestDeletesDoNotFollowSymlinksOutsideRoot(t *testing.T) {
+	storage := newTestStorage(t)
+	outside := t.TempDir()
+	control := filepath.Join(outside, "control.part")
+	if err := os.WriteFile(control, []byte("unchanged"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(storage.rootPath, "uploads"), 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(storage.rootPath, "uploads", "7")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	if err := storage.DeleteUpload(context.Background(), 7); err != nil {
+		t.Fatalf("DeleteUpload() error = %v", err)
+	}
+	assertFileContent(t, control, "unchanged")
+}
+
 func TestWritePartKeepsArtifactsIndependent(t *testing.T) {
 	storage := newTestStorage(t)
 	var artifacts []ports.AudioArtifact
@@ -122,7 +219,7 @@ func TestWritePartCleansPartialFiles(t *testing.T) {
 			if !errors.Is(err, tt.want) {
 				t.Fatalf("WritePart() error = %v, want %v", err, tt.want)
 			}
-			directory := filepath.Join(storage.root, "uploads", "7", "parts")
+			directory := filepath.Join(storage.rootPath, "uploads", "7", "parts")
 			entries, readErr := os.ReadDir(directory)
 			if readErr != nil {
 				t.Fatalf("ReadDir() error = %v", readErr)
@@ -134,12 +231,76 @@ func TestWritePartCleansPartialFiles(t *testing.T) {
 	}
 }
 
+func TestPublishFileErrors(t *testing.T) {
+	tests := []struct {
+		name       string
+		closeFile  bool
+		removeFile bool
+	}{
+		{name: "sync", closeFile: true},
+		{name: "rename", removeFile: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			storage := newTestStorage(t)
+			directory := filepath.Join("uploads", "7", "parts")
+			if err := storage.mkdirAll(directory); err != nil {
+				t.Fatalf("mkdirAll() error = %v", err)
+			}
+			file, temporaryPath, err := storage.createUniqueFile(directory, ".part-", ".tmp")
+			if err != nil {
+				t.Fatalf("createUniqueFile() error = %v", err)
+			}
+			defer file.Close()
+			defer storage.root.Remove(temporaryPath)
+			if _, err := file.WriteString("data"); err != nil {
+				t.Fatalf("WriteString() error = %v", err)
+			}
+			if tt.closeFile {
+				if err := file.Close(); err != nil {
+					t.Fatalf("Close() error = %v", err)
+				}
+			}
+			if tt.removeFile {
+				if err := storage.root.Remove(temporaryPath); err != nil {
+					t.Fatalf("Remove() error = %v", err)
+				}
+			}
+			finalPath := filepath.Join(directory, "1-final.part")
+			if err := storage.publishFile(file, temporaryPath, finalPath); err == nil {
+				t.Fatal("publishFile() error = nil")
+			}
+			if _, err := storage.root.Stat(finalPath); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("final file exists after failed publish: %v", err)
+			}
+		})
+	}
+}
+
+func TestStorageCloseRejectsFurtherOperations(t *testing.T) {
+	storage, err := NewStorage(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStorage() error = %v", err)
+	}
+	if err := storage.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	if _, err := storage.WritePart(context.Background(), 7, 1, strings.NewReader("data"), 4); err == nil {
+		t.Fatal("WritePart() succeeded after Close")
+	}
+}
+
 func newTestStorage(t *testing.T) *Storage {
 	t.Helper()
 	storage, err := NewStorage(t.TempDir())
 	if err != nil {
 		t.Fatalf("NewStorage() error = %v", err)
 	}
+	t.Cleanup(func() {
+		if err := storage.Close(); err != nil {
+			t.Errorf("Close() error = %v", err)
+		}
+	})
 	return storage
 }
 
@@ -184,18 +345,54 @@ func TestAssembleUsesConfirmedArtifactPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Assemble() error = %v", err)
 	}
-	content, err := os.ReadFile(artifact.Path)
+	assertFileContent(t, artifact.Path, "abcd")
+	repeated, err := storage.Assemble(context.Background(), 7, 21, []string{first.Path, second.Path}, 4, checksum[:])
 	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
+		t.Fatalf("repeated Assemble() error = %v", err)
 	}
-	if string(content) != "abcd" {
-		t.Errorf("assembled content = %q, want abcd", content)
+	if repeated.Path == artifact.Path {
+		t.Fatal("Assemble() reused an original candidate path")
+	}
+	assertFileContent(t, repeated.Path, "abcd")
+	entries, err := os.ReadDir(filepath.Dir(artifact.Path))
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 2 {
+		t.Errorf("meeting directory contains %d files, want two immutable originals", len(entries))
+	}
+}
+
+func TestLegacyOriginalPathRemainsAccessible(t *testing.T) {
+	storage := newTestStorage(t)
+	path := filepath.Join(storage.rootPath, "meetings", "21", "original.audio")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(path, []byte("legacy"), 0o600); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	relative, err := storage.safeArtifactPath(path)
+	if err != nil {
+		t.Fatalf("safeArtifactPath() error = %v", err)
+	}
+	file, err := storage.root.Open(relative)
+	if err != nil {
+		t.Fatalf("root.Open() error = %v", err)
+	}
+	defer file.Close()
+	content, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatalf("ReadAll() error = %v", err)
+	}
+	if string(content) != "legacy" {
+		t.Errorf("legacy content = %q, want legacy", content)
 	}
 }
 
 func TestAssembleReportsMissingArtifact(t *testing.T) {
 	storage := newTestStorage(t)
-	path := filepath.Join(storage.root, "uploads", "7", "parts", "missing.part")
+	path := filepath.Join(storage.rootPath, "uploads", "7", "parts", "missing.part")
 	_, err := storage.Assemble(context.Background(), 7, 21, []string{path}, 4, make([]byte, sha256.Size))
 	if !errors.Is(err, domain.ErrSourceMissing) {
 		t.Fatalf("Assemble() error = %v, want ErrSourceMissing", err)
@@ -217,7 +414,7 @@ func TestAssembleRejectsFullChecksumMismatch(t *testing.T) {
 	if !errors.Is(err, domain.ErrChecksumMismatch) {
 		t.Fatalf("Assemble() error = %v, want ErrChecksumMismatch", err)
 	}
-	path := filepath.Join(storage.root, "meetings", "21", "original.audio")
+	path := filepath.Join(storage.rootPath, "meetings", "21", "original.audio")
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("assembled file exists after checksum mismatch: %v", err)
 	}
@@ -230,9 +427,20 @@ func TestAssembleRejectsFullChecksumMismatch(t *testing.T) {
 	}
 }
 
+func assertFileContent(t *testing.T, path, want string) {
+	t.Helper()
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if string(content) != want {
+		t.Errorf("content = %q, want %q", content, want)
+	}
+}
+
 func TestDeleteNormalizedPreservesOriginal(t *testing.T) {
 	storage := newTestStorage(t)
-	directory := filepath.Join(storage.root, "meetings", "21")
+	directory := filepath.Join(storage.rootPath, "meetings", "21")
 	if err := os.MkdirAll(directory, 0o750); err != nil {
 		t.Fatalf("MkdirAll() error = %v", err)
 	}

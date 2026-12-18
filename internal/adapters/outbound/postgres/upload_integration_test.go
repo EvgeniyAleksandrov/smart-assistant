@@ -18,6 +18,7 @@ import (
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/localaudio"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/adapters/outbound/postgres"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/meetings"
+	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/ports"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/app/processing"
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/domain"
 	"github.com/testcontainers/testcontainers-go"
@@ -69,6 +70,11 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStorage() error = %v", err)
 	}
+	t.Cleanup(func() {
+		if err := storage.Close(); err != nil {
+			t.Errorf("close audio storage: %v", err)
+		}
+	})
 	store := postgres.NewUploadStore(pool)
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	service := meetings.NewUploadService(store, storage, 1024, 4, time.Hour, meetings.WithUploadClock(func() time.Time { return now }))
@@ -116,6 +122,13 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 		t.Errorf("concurrent part paths = %q and %q, want one confirmed path", outcomes[0].part.Path, outcomes[1].part.Path)
 	}
 	part := outcomes[0].part
+	state, err := service.UploadState(ctx, ownerID, created.ID)
+	if err != nil {
+		t.Fatalf("UploadState() error = %v", err)
+	}
+	if len(state.ConfirmedParts) != 1 || state.ConfirmedParts[0] != 1 {
+		t.Fatalf("confirmed parts after race = %v, want [1]", state.ConfirmedParts)
+	}
 	repeatedPart, err := service.PutPart(ctx, ownerID, created.ID, 1, firstChecksum, failingReader{})
 	if err != nil {
 		t.Fatalf("repeated PutPart() error = %v", err)
@@ -209,8 +222,9 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	if stage != domain.StageAssembling || assetCount != 0 {
 		t.Errorf("stale assembly committed state: stage=%s assets=%d", stage, assetCount)
 	}
-	if err := service.ProcessAssembly(ctx, reclaimed, completed); err != nil {
-		t.Fatalf("ProcessAssembly() error = %v", err)
+	cleanupService := meetings.NewUploadService(store, &cleanupFailureStorage{AudioStorage: storage}, 1024, 4, time.Hour, meetings.WithUploadClock(func() time.Time { return now }))
+	if err := cleanupService.ProcessAssembly(ctx, reclaimed, completed); err != nil {
+		t.Fatalf("ProcessAssembly() returned cleanup error = %v", err)
 	}
 	if err := pool.QueryRow(ctx, "SELECT stage FROM processing_jobs WHERE id = $1", completed.Job.ID).Scan(&stage); err != nil {
 		t.Fatalf("query processing stage: %v", err)
@@ -218,8 +232,76 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	if stage != domain.StageNormalizing {
 		t.Errorf("assembly stage = %s, want normalizing", stage)
 	}
+	var originalPath string
+	if err := pool.QueryRow(ctx, "SELECT path FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'", completed.Meeting.ID).Scan(&originalPath); err != nil {
+		t.Fatalf("query original after cleanup failure: %v", err)
+	}
+	originalContent, err := os.ReadFile(originalPath)
+	if err != nil {
+		t.Fatalf("read original after cleanup failure: %v", err)
+	}
+	if !bytes.Equal(originalContent, []byte("abcdefghij")) {
+		t.Errorf("original content = %q, want full uploaded content", originalContent)
+	}
+	if _, err := os.Stat(filepath.Dir(part.Path)); err != nil {
+		t.Errorf("source parts missing after cleanup failure: %v", err)
+	}
+	retryClaim, err := dispatcher.Claim(ctx, "assembly-retry-worker")
+	if err != nil {
+		t.Fatalf("claim assembly cleanup retry: %v", err)
+	}
+	if err := service.ProcessAssembly(ctx, retryClaim, completed); err != nil {
+		t.Fatalf("repeated ProcessAssembly() error = %v", err)
+	}
 	if _, err := os.Stat(filepath.Dir(part.Path)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("assembled upload parts directory was not deleted: %v", err)
+	}
+	referencedPaths, err := store.ReferencedPaths(ctx)
+	if err != nil {
+		t.Fatalf("ReferencedPaths() error = %v", err)
+	}
+	for _, want := range []string{part.Path, originalPath} {
+		if !containsPath(referencedPaths, want) {
+			t.Errorf("referenced paths do not contain %q", want)
+		}
+	}
+	completedUploadIDs, err := store.CompletedUploadIDs(ctx)
+	if err != nil {
+		t.Fatalf("CompletedUploadIDs() error = %v", err)
+	}
+	if len(completedUploadIDs) != 1 || completedUploadIDs[0] != created.ID {
+		t.Errorf("completed upload IDs = %v, want [%d]", completedUploadIDs, created.ID)
+	}
+	var confirmedPath string
+	var confirmedSize int64
+	var confirmedChecksum []byte
+	if err := pool.QueryRow(ctx, "SELECT path, size, checksum_sha256 FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'", completed.Meeting.ID).Scan(&confirmedPath, &confirmedSize, &confirmedChecksum); err != nil {
+		t.Fatalf("query confirmed original: %v", err)
+	}
+	duplicateClaim, err := dispatcher.Claim(ctx, "assembly-duplicate-worker")
+	if err != nil {
+		t.Fatalf("claim duplicate assembly: %v", err)
+	}
+	confirmedArtifact, inserted, err := store.RecordAssembly(ctx, duplicateClaim, completed, ports.AudioArtifact{Path: confirmedPath + "-duplicate", Size: confirmedSize, SHA256: confirmedChecksum})
+	if err != nil {
+		t.Fatalf("duplicate RecordAssembly() error = %v", err)
+	}
+	if inserted || confirmedArtifact.Path != confirmedPath {
+		t.Errorf("duplicate assembly = %+v inserted=%t, want existing path %q", confirmedArtifact, inserted, confirmedPath)
+	}
+	conflictClaim, err := dispatcher.Claim(ctx, "assembly-conflict-worker")
+	if err != nil {
+		t.Fatalf("claim conflicting assembly: %v", err)
+	}
+	if _, _, err := store.RecordAssembly(ctx, conflictClaim, completed, ports.AudioArtifact{Path: confirmedPath + "-conflict", Size: confirmedSize, SHA256: otherChecksum}); !errors.Is(err, domain.ErrUploadConflict) {
+		t.Fatalf("conflicting RecordAssembly() error = %v, want ErrUploadConflict", err)
+	}
+	var preservedPath string
+	if err := pool.QueryRow(ctx, "SELECT path FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'", completed.Meeting.ID).Scan(&preservedPath); err != nil {
+		t.Fatalf("query preserved original: %v", err)
+	}
+	if preservedPath != confirmedPath {
+		t.Errorf("conflict replaced original path = %q, want %q", preservedPath, confirmedPath)
 	}
 	repeatedComplete, err := service.CompleteUpload(ctx, ownerID, created.ID, "complete-key")
 	if err != nil {
@@ -369,6 +451,14 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	}
 }
 
+type cleanupFailureStorage struct {
+	ports.AudioStorage
+}
+
+func (s *cleanupFailureStorage) DeleteParts(context.Context, int64) error {
+	return errors.New("injected parts cleanup failure")
+}
+
 type partLookupBarrier struct {
 	*postgres.UploadStore
 	done  chan struct{}
@@ -429,6 +519,15 @@ func assertSinglePartArtifact(t *testing.T, path string) {
 	if len(entries) != 1 {
 		t.Errorf("part directory contains %d files, want one confirmed artifact", len(entries))
 	}
+}
+
+func containsPath(paths []string, want string) bool {
+	for _, path := range paths {
+		if path == want {
+			return true
+		}
+	}
+	return false
 }
 
 func checksumBytes(content []byte) []byte {
