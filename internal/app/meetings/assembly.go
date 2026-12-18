@@ -32,11 +32,26 @@ func (s *UploadService) CompleteUpload(ctx context.Context, ownerID, uploadID in
 }
 
 func (s *UploadService) ProcessAssembly(ctx context.Context, job domain.ProcessingJob, result domain.CompletionResult) error {
+	parts, err := s.store.ListParts(ctx, result.Upload.OwnerID, result.Upload.ID)
+	if err != nil {
+		logMeetingStoreError(ctx, "list_upload_parts")
+		return fmt.Errorf("list upload parts: %w", err)
+	}
+	if len(parts) != result.Upload.PartCount {
+		return fmt.Errorf("%w: got %d of %d parts", domain.ErrUploadIncomplete, len(parts), result.Upload.PartCount)
+	}
+	paths := make([]string, len(parts))
+	for i, part := range parts {
+		if part.UploadID != result.Upload.ID || part.PartNumber != i+1 {
+			return fmt.Errorf("%w: expected part %d", domain.ErrUploadIncomplete, i+1)
+		}
+		paths[i] = part.Path
+	}
 	artifact, err := s.storage.Assemble(
 		ctx,
 		result.Upload.ID,
 		result.Meeting.ID,
-		result.Upload.PartCount,
+		paths,
 		result.Upload.FileSize,
 		result.Upload.ChecksumSHA256,
 	)

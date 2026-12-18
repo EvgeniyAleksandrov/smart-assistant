@@ -37,6 +37,20 @@ func TestProcessAssemblyReturnsErrorsWithoutRecordingResult(t *testing.T) {
 	}
 }
 
+func TestProcessAssemblyRejectsIncompleteParts(t *testing.T) {
+	store := &assemblyStore{}
+	storage := &assemblyStorage{}
+	service := NewUploadService(store, storage, 1024, 128, time.Minute)
+	result := assemblyCompletion()
+	result.Upload.PartCount = 2
+	if err := service.ProcessAssembly(context.Background(), result.Job, result); !errors.Is(err, domain.ErrUploadIncomplete) {
+		t.Fatalf("ProcessAssembly() error = %v, want ErrUploadIncomplete", err)
+	}
+	if storage.assembleCalls != 0 || store.recordCalls != 0 || storage.deleteCalls != 0 {
+		t.Errorf("incomplete assembly side effects: assemble=%d record=%d delete=%d", storage.assembleCalls, store.recordCalls, storage.deleteCalls)
+	}
+}
+
 func TestProcessAssemblyRecordsSuccessfulResult(t *testing.T) {
 	store := &assemblyStore{}
 	storage := &assemblyStorage{artifact: ports.AudioArtifact{Path: "/audio/original.wav", Size: 12}}
@@ -46,6 +60,9 @@ func TestProcessAssemblyRecordsSuccessfulResult(t *testing.T) {
 	}
 	if store.recordCalls != 1 || storage.deleteCalls != 1 {
 		t.Errorf("successful assembly side effects: record=%d delete=%d", store.recordCalls, storage.deleteCalls)
+	}
+	if len(storage.paths) != 1 || storage.paths[0] != "/audio/part" {
+		t.Errorf("assembly paths = %v, want confirmed path", storage.paths)
 	}
 }
 
@@ -58,20 +75,24 @@ func assemblyCompletion() domain.CompletionResult {
 }
 
 type assemblyStorage struct {
-	artifact    ports.AudioArtifact
-	err         error
-	deleteCalls int
+	artifact      ports.AudioArtifact
+	err           error
+	paths         []string
+	assembleCalls int
+	deleteCalls   int
 }
 
 func (s *assemblyStorage) WritePart(context.Context, int64, int, io.Reader, int64) (ports.AudioArtifact, error) {
 	return ports.AudioArtifact{}, nil
 }
 
-func (s *assemblyStorage) DeletePart(context.Context, int64, int) error {
+func (s *assemblyStorage) DeletePart(context.Context, string) error {
 	return nil
 }
 
-func (s *assemblyStorage) Assemble(context.Context, int64, int64, int, int64, []byte) (ports.AudioArtifact, error) {
+func (s *assemblyStorage) Assemble(_ context.Context, _, _ int64, paths []string, _ int64, _ []byte) (ports.AudioArtifact, error) {
+	s.assembleCalls++
+	s.paths = append([]string(nil), paths...)
 	return s.artifact, s.err
 }
 
@@ -106,12 +127,12 @@ func (s *assemblyStore) PartByNumber(context.Context, int64, int64, int) (domain
 	return domain.UploadPart{}, nil
 }
 
-func (s *assemblyStore) SavePart(_ context.Context, _ int64, part domain.UploadPart) (domain.UploadPart, error) {
-	return part, nil
+func (s *assemblyStore) SavePart(_ context.Context, _ int64, part domain.UploadPart) (domain.UploadPart, bool, error) {
+	return part, true, nil
 }
 
 func (s *assemblyStore) ListParts(context.Context, int64, int64) ([]domain.UploadPart, error) {
-	return nil, nil
+	return []domain.UploadPart{{UploadID: 7, PartNumber: 1, Path: "/audio/part"}}, nil
 }
 
 func (s *assemblyStore) CompleteUpload(context.Context, int64, int64, string, time.Time) (domain.CompletionResult, error) {

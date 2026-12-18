@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,10 +101,21 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 
 	firstContent := []byte("abcd")
 	firstChecksum := checksumBytes(firstContent)
-	part, err := service.PutPart(ctx, ownerID, created.ID, 1, firstChecksum, bytes.NewReader(firstContent))
-	if err != nil {
-		t.Fatalf("PutPart() error = %v", err)
+	racingStore := &partLookupBarrier{UploadStore: store, done: make(chan struct{})}
+	racingService := meetings.NewUploadService(racingStore, storage, 1024, 4, time.Hour, meetings.WithUploadClock(func() time.Time { return now }))
+	outcomes := raceUploadParts(ctx, racingService, ownerID, created.ID, [2]uploadPartAttempt{
+		{content: firstContent, checksum: firstChecksum},
+		{content: firstContent, checksum: firstChecksum},
+	})
+	for _, outcome := range outcomes {
+		if outcome.err != nil {
+			t.Fatalf("concurrent PutPart() error = %v", outcome.err)
+		}
 	}
+	if outcomes[0].part.Path != outcomes[1].part.Path {
+		t.Errorf("concurrent part paths = %q and %q, want one confirmed path", outcomes[0].part.Path, outcomes[1].part.Path)
+	}
+	part := outcomes[0].part
 	repeatedPart, err := service.PutPart(ctx, ownerID, created.ID, 1, firstChecksum, failingReader{})
 	if err != nil {
 		t.Fatalf("repeated PutPart() error = %v", err)
@@ -112,6 +124,22 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 		t.Errorf("repeated part path = %q, want %q", repeatedPart.Path, part.Path)
 	}
 	otherChecksum := checksumBytes([]byte("wxyz"))
+	duplicate := part
+	duplicate.Path = filepath.Join(storageRoot, "duplicate.part")
+	resolved, inserted, err := store.SavePart(ctx, ownerID, duplicate)
+	if err != nil {
+		t.Fatalf("SavePart() duplicate error = %v", err)
+	}
+	if inserted {
+		t.Error("SavePart() inserted a duplicate part")
+	}
+	if resolved.Path != part.Path {
+		t.Errorf("SavePart() duplicate path = %q, want confirmed path %q", resolved.Path, part.Path)
+	}
+	duplicate.ChecksumSHA256 = otherChecksum
+	if _, _, err := store.SavePart(ctx, ownerID, duplicate); !errors.Is(err, domain.ErrUploadConflict) {
+		t.Errorf("SavePart() conflict error = %v, want ErrUploadConflict", err)
+	}
 	if _, err := service.PutPart(ctx, ownerID, created.ID, 1, otherChecksum, bytes.NewReader([]byte("wxyz"))); !errors.Is(err, domain.ErrUploadConflict) {
 		t.Errorf("changed PutPart() error = %v, want ErrUploadConflict", err)
 	}
@@ -122,6 +150,7 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	if !bytes.Equal(stored, firstContent) {
 		t.Errorf("confirmed part changed to %q", stored)
 	}
+	assertSinglePartArtifact(t, part.Path)
 	if _, err := service.PutPart(ctx, otherOwnerID, created.ID, 2, checksumBytes([]byte("efgh")), bytes.NewReader([]byte("efgh"))); !errors.Is(err, domain.ErrUploadNotFound) {
 		t.Errorf("foreign PutPart() error = %v, want ErrUploadNotFound", err)
 	}
@@ -189,8 +218,8 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	if stage != domain.StageNormalizing {
 		t.Errorf("assembly stage = %s, want normalizing", stage)
 	}
-	if _, err := os.Stat(part.Path); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("assembled upload parts were not deleted: %v", err)
+	if _, err := os.Stat(filepath.Dir(part.Path)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("assembled upload parts directory was not deleted: %v", err)
 	}
 	repeatedComplete, err := service.CompleteUpload(ctx, ownerID, created.ID, "complete-key")
 	if err != nil {
@@ -212,13 +241,102 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	if meetingCount != 1 || jobCount != 1 {
 		t.Errorf("completion created duplicates: meetings=%d jobs=%d", meetingCount, jobCount)
 	}
+	var assembledSize int64
 	var assembledChecksum []byte
-	if err := pool.QueryRow(ctx, "SELECT checksum_sha256 FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'", completed.Meeting.ID).Scan(&assembledChecksum); err != nil {
+	if err := pool.QueryRow(ctx, "SELECT size, checksum_sha256 FROM audio_assets WHERE meeting_id = $1 AND kind = 'original'", completed.Meeting.ID).Scan(&assembledSize, &assembledChecksum); err != nil {
 		t.Fatalf("query assembled asset: %v", err)
+	}
+	if assembledSize != created.FileSize {
+		t.Errorf("assembled size = %d, want %d", assembledSize, created.FileSize)
 	}
 	if !bytes.Equal(assembledChecksum, wholeChecksum) {
 		t.Errorf("assembled checksum = %x, want %x", assembledChecksum, wholeChecksum)
 	}
+
+	conflictUpload, err := service.CreateUpload(ctx, ownerID, meetings.CreateUploadRequest{
+		IdempotencyKey: "concurrent-conflict-key",
+		FileName:       "concurrent-conflict.wav",
+		FileSize:       4,
+		ChecksumSHA256: checksumBytes([]byte("abcd")),
+	})
+	if err != nil {
+		t.Fatalf("create conflict upload: %v", err)
+	}
+	conflictStore := &partLookupBarrier{UploadStore: store, done: make(chan struct{})}
+	conflictService := meetings.NewUploadService(conflictStore, storage, 1024, 4, time.Hour, meetings.WithUploadClock(func() time.Time { return now }))
+	conflictOutcomes := raceUploadParts(ctx, conflictService, ownerID, conflictUpload.ID, [2]uploadPartAttempt{
+		{content: []byte("abcd"), checksum: checksumBytes([]byte("abcd"))},
+		{content: []byte("wxyz"), checksum: checksumBytes([]byte("wxyz"))},
+	})
+	var conflictPart domain.UploadPart
+	conflicts := 0
+	for _, outcome := range conflictOutcomes {
+		if outcome.err == nil {
+			conflictPart = outcome.part
+			continue
+		}
+		if !errors.Is(outcome.err, domain.ErrUploadConflict) {
+			t.Fatalf("conflicting PutPart() error = %v", outcome.err)
+		}
+		conflicts++
+	}
+	if conflicts != 1 || conflictPart.Path == "" {
+		t.Fatalf("conflict outcomes = %+v, want one success and one conflict", conflictOutcomes)
+	}
+	confirmedConflictPart, err := store.PartByNumber(ctx, ownerID, conflictUpload.ID, 1)
+	if err != nil {
+		t.Fatalf("find conflict winner: %v", err)
+	}
+	if conflictPart.Path != confirmedConflictPart.Path {
+		t.Errorf("conflict response path = %q, want stored path %q", conflictPart.Path, confirmedConflictPart.Path)
+	}
+	conflictContent, err := os.ReadFile(confirmedConflictPart.Path)
+	if err != nil {
+		t.Fatalf("read conflict winner: %v", err)
+	}
+	if !bytes.Equal(checksumBytes(conflictContent), confirmedConflictPart.ChecksumSHA256) {
+		t.Errorf("conflict winner content does not match confirmed checksum")
+	}
+	assertSinglePartArtifact(t, confirmedConflictPart.Path)
+
+	mismatchUpload, err := service.CreateUpload(ctx, ownerID, meetings.CreateUploadRequest{
+		IdempotencyKey: "concurrent-mismatch-key",
+		FileName:       "concurrent-mismatch.wav",
+		FileSize:       4,
+		ChecksumSHA256: checksumBytes([]byte("abcd")),
+	})
+	if err != nil {
+		t.Fatalf("create mismatch upload: %v", err)
+	}
+	mismatchStore := &partLookupBarrier{UploadStore: store, done: make(chan struct{})}
+	mismatchService := meetings.NewUploadService(mismatchStore, storage, 1024, 4, time.Hour, meetings.WithUploadClock(func() time.Time { return now }))
+	mismatchOutcomes := raceUploadParts(ctx, mismatchService, ownerID, mismatchUpload.ID, [2]uploadPartAttempt{
+		{content: []byte("abcd"), checksum: checksumBytes([]byte("abcd"))},
+		{content: []byte("abcd"), checksum: checksumBytes([]byte("wxyz"))},
+	})
+	var mismatchPart domain.UploadPart
+	mismatches := 0
+	for _, outcome := range mismatchOutcomes {
+		if outcome.err == nil {
+			mismatchPart = outcome.part
+			continue
+		}
+		if !errors.Is(outcome.err, domain.ErrChecksumMismatch) {
+			t.Fatalf("mismatch PutPart() error = %v", outcome.err)
+		}
+		mismatches++
+	}
+	if mismatches != 1 || mismatchPart.Path == "" {
+		t.Fatalf("mismatch outcomes = %+v, want one success and one checksum mismatch", mismatchOutcomes)
+	}
+	mismatchContent, err := os.ReadFile(mismatchPart.Path)
+	if err != nil {
+		t.Fatalf("read confirmed part after mismatch: %v", err)
+	}
+	if !bytes.Equal(mismatchContent, []byte("abcd")) {
+		t.Errorf("confirmed part after mismatch = %q, want abcd", mismatchContent)
+	}
+	assertSinglePartArtifact(t, mismatchPart.Path)
 
 	expiring, err := service.CreateUpload(ctx, ownerID, meetings.CreateUploadRequest{
 		IdempotencyKey: "expiring-key",
@@ -248,6 +366,68 @@ func TestUploadCreationAndIdempotentParts(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(storageRoot, "uploads", strconv.FormatInt(expiring.ID, 10))); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expired upload files remain: %v", err)
+	}
+}
+
+type partLookupBarrier struct {
+	*postgres.UploadStore
+	done  chan struct{}
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *partLookupBarrier) PartByNumber(ctx context.Context, ownerID, uploadID int64, partNumber int) (domain.UploadPart, error) {
+	part, err := s.UploadStore.PartByNumber(ctx, ownerID, uploadID, partNumber)
+	if !errors.Is(err, domain.ErrUploadNotFound) {
+		return part, err
+	}
+	s.mu.Lock()
+	s.calls++
+	if s.calls == 2 {
+		close(s.done)
+	}
+	s.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return domain.UploadPart{}, ctx.Err()
+	case <-s.done:
+	}
+	return part, err
+}
+
+type uploadPartAttempt struct {
+	content  []byte
+	checksum []byte
+}
+
+type uploadPartOutcome struct {
+	part domain.UploadPart
+	err  error
+}
+
+func raceUploadParts(ctx context.Context, service *meetings.UploadService, ownerID, uploadID int64, attempts [2]uploadPartAttempt) [2]uploadPartOutcome {
+	var outcomes [2]uploadPartOutcome
+	var wg sync.WaitGroup
+	for i, attempt := range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			part, err := service.PutPart(ctx, ownerID, uploadID, 1, attempt.checksum, bytes.NewReader(attempt.content))
+			outcomes[i] = uploadPartOutcome{part: part, err: err}
+		}()
+	}
+	wg.Wait()
+	return outcomes
+}
+
+func assertSinglePartArtifact(t *testing.T, path string) {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil {
+		t.Fatalf("ReadDir() error = %v", err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("part directory contains %d files, want one confirmed artifact", len(entries))
 	}
 }
 

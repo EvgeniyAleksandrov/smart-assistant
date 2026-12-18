@@ -19,8 +19,8 @@ type AudioArtifact struct {
 
 type AudioStorage interface {
 	WritePart(context.Context, int64, int, io.Reader, int64) (AudioArtifact, error)
-	DeletePart(context.Context, int64, int) error
-	Assemble(context.Context, int64, int64, int, int64, []byte) (AudioArtifact, error)
+	DeletePart(context.Context, string) error
+	Assemble(context.Context, int64, int64, []string, int64, []byte) (AudioArtifact, error)
 	DeleteParts(context.Context, int64) error
 	DeleteUpload(context.Context, int64) error
 	DeleteNormalized(context.Context, int64) error

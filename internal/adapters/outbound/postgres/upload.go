@@ -95,13 +95,14 @@ func (s *UploadStore) PartByNumber(ctx context.Context, ownerID, uploadID int64,
 	return part, nil
 }
 
-func (s *UploadStore) SavePart(ctx context.Context, ownerID int64, part domain.UploadPart) (domain.UploadPart, error) {
+func (s *UploadStore) SavePart(ctx context.Context, ownerID int64, part domain.UploadPart) (domain.UploadPart, bool, error) {
 	if _, err := s.UploadByID(ctx, ownerID, part.UploadID); err != nil {
-		return domain.UploadPart{}, err
+		return domain.UploadPart{}, false, err
 	}
 	err := s.pool.QueryRow(ctx,
 		`INSERT INTO upload_parts (upload_id, part_number, size, checksum_sha256, path, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (upload_id, part_number) DO NOTHING
 		RETURNING upload_id, part_number, size, checksum_sha256, path, created_at`,
 		part.UploadID,
 		part.PartNumber,
@@ -110,10 +111,20 @@ func (s *UploadStore) SavePart(ctx context.Context, ownerID int64, part domain.U
 		part.Path,
 		part.CreatedAt,
 	).Scan(&part.UploadID, &part.PartNumber, &part.Size, &part.ChecksumSHA256, &part.Path, &part.CreatedAt)
-	if err != nil {
-		return domain.UploadPart{}, fmt.Errorf("insert upload part: %w", err)
+	if err == nil {
+		return part, true, nil
 	}
-	return part, nil
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return domain.UploadPart{}, false, fmt.Errorf("insert upload part: %w", err)
+	}
+	existing, err := s.PartByNumber(ctx, ownerID, part.UploadID, part.PartNumber)
+	if err != nil {
+		return domain.UploadPart{}, false, fmt.Errorf("find conflicting upload part: %w", err)
+	}
+	if !bytes.Equal(existing.ChecksumSHA256, part.ChecksumSHA256) {
+		return domain.UploadPart{}, false, domain.ErrUploadConflict
+	}
+	return existing, false, nil
 }
 
 const uploadColumns = "id, owner_id, idempotency_key, file_name, file_size, part_size, part_count, checksum_sha256, status, completion_key, expires_at, created_at, updated_at, completed_at"

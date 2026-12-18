@@ -35,19 +35,14 @@ func (s *Storage) WritePart(ctx context.Context, uploadID int64, partNumber int,
 	if uploadID <= 0 || partNumber <= 0 || expectedBytes < 0 {
 		return ports.AudioArtifact{}, fmt.Errorf("invalid part identity or size limit")
 	}
-	path, err := s.safePath(
-		"uploads",
-		strconv.FormatInt(uploadID, 10),
-		"parts",
-		strconv.Itoa(partNumber)+".part",
-	)
+	directory, err := s.safePath("uploads", strconv.FormatInt(uploadID, 10), "parts")
 	if err != nil {
 		return ports.AudioArtifact{}, err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+	if err := os.MkdirAll(directory, 0o750); err != nil {
 		return ports.AudioArtifact{}, fmt.Errorf("create part directory: %w", err)
 	}
-	file, err := os.CreateTemp(filepath.Dir(path), ".upload-*")
+	file, err := os.CreateTemp(directory, strconv.Itoa(partNumber)+"-*.part")
 	if err != nil {
 		return ports.AudioArtifact{}, fmt.Errorf("create temporary part: %w", err)
 	}
@@ -81,15 +76,12 @@ func (s *Storage) WritePart(ctx context.Context, uploadID int64, partNumber int,
 	if err := ctx.Err(); err != nil {
 		return ports.AudioArtifact{}, err
 	}
-	if err := os.Rename(temporaryPath, path); err != nil {
-		return ports.AudioArtifact{}, fmt.Errorf("commit part: %w", err)
-	}
 	committed = true
-	return ports.AudioArtifact{Path: path, Size: written, SHA256: hash.Sum(nil)}, nil
+	return ports.AudioArtifact{Path: temporaryPath, Size: written, SHA256: hash.Sum(nil)}, nil
 }
 
-func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partCount int, expectedSize int64, expectedSHA256 []byte) (ports.AudioArtifact, error) {
-	if uploadID <= 0 || meetingID <= 0 || partCount <= 0 || expectedSize <= 0 || len(expectedSHA256) != sha256.Size {
+func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partPaths []string, expectedSize int64, expectedSHA256 []byte) (ports.AudioArtifact, error) {
+	if uploadID <= 0 || meetingID <= 0 || len(partPaths) == 0 || expectedSize <= 0 || len(expectedSHA256) != sha256.Size {
 		return ports.AudioArtifact{}, fmt.Errorf("invalid assembly parameters")
 	}
 	path, err := s.safePath("meetings", strconv.FormatInt(meetingID, 10), "original.audio")
@@ -114,8 +106,9 @@ func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partC
 	hash := sha256.New()
 	var written int64
 	buffer := make([]byte, 128*1024)
-	for partNumber := 1; partNumber <= partCount; partNumber++ {
-		partPath, err := s.safePath("uploads", strconv.FormatInt(uploadID, 10), "parts", strconv.Itoa(partNumber)+".part")
+	for i, path := range partPaths {
+		partNumber := i + 1
+		partPath, err := s.safeArtifactPath(path)
 		if err != nil {
 			return ports.AudioArtifact{}, err
 		}
@@ -152,11 +145,8 @@ func (s *Storage) Assemble(ctx context.Context, uploadID, meetingID int64, partC
 	return ports.AudioArtifact{Path: path, Size: written, SHA256: hash.Sum(nil)}, nil
 }
 
-func (s *Storage) DeletePart(ctx context.Context, uploadID int64, partNumber int) error {
-	if uploadID <= 0 || partNumber <= 0 {
-		return fmt.Errorf("invalid part identity")
-	}
-	path, err := s.safePath("uploads", strconv.FormatInt(uploadID, 10), "parts", strconv.Itoa(partNumber)+".part")
+func (s *Storage) DeletePart(ctx context.Context, path string) error {
+	path, err := s.safeArtifactPath(path)
 	if err != nil {
 		return err
 	}
@@ -210,6 +200,17 @@ func (s *Storage) DeleteNormalized(ctx context.Context, meetingID int64) error {
 		return fmt.Errorf("delete normalized WAV: %w", err)
 	}
 	return nil
+}
+
+func (s *Storage) safeArtifactPath(path string) (string, error) {
+	if path == "" || !filepath.IsAbs(path) {
+		return "", fmt.Errorf("invalid audio artifact path")
+	}
+	relative, err := filepath.Rel(s.root, path)
+	if err != nil || relative == ".." || strings.HasPrefix(relative, ".."+string(filepath.Separator)) || filepath.IsAbs(relative) {
+		return "", fmt.Errorf("path escapes audio storage root")
+	}
+	return path, nil
 }
 
 func (s *Storage) safePath(elements ...string) (string, error) {

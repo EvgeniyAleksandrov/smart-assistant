@@ -26,7 +26,7 @@ type UploadStore interface {
 	CreateUpload(context.Context, domain.UploadSession) (domain.UploadSession, error)
 	UploadByID(context.Context, int64, int64) (domain.UploadSession, error)
 	PartByNumber(context.Context, int64, int64, int) (domain.UploadPart, error)
-	SavePart(context.Context, int64, domain.UploadPart) (domain.UploadPart, error)
+	SavePart(context.Context, int64, domain.UploadPart) (domain.UploadPart, bool, error)
 	ListParts(context.Context, int64, int64) ([]domain.UploadPart, error)
 	CompleteUpload(context.Context, int64, int64, string, time.Time) (domain.CompletionResult, error)
 	RecordAssembly(context.Context, domain.ProcessingJob, domain.CompletionResult, ports.AudioArtifact) error
@@ -133,10 +133,10 @@ func (s *UploadService) PutPart(ctx context.Context, ownerID, uploadID int64, pa
 		return domain.UploadPart{}, fmt.Errorf("store upload part: %w", err)
 	}
 	if !bytes.Equal(artifact.SHA256, checksum) {
-		_ = s.storage.DeletePart(ctx, uploadID, partNumber)
+		_ = s.storage.DeletePart(ctx, artifact.Path)
 		return domain.UploadPart{}, domain.ErrChecksumMismatch
 	}
-	part, err := s.store.SavePart(ctx, ownerID, domain.UploadPart{
+	part, inserted, err := s.store.SavePart(ctx, ownerID, domain.UploadPart{
 		UploadID:       uploadID,
 		PartNumber:     partNumber,
 		Size:           artifact.Size,
@@ -145,9 +145,12 @@ func (s *UploadService) PutPart(ctx context.Context, ownerID, uploadID int64, pa
 		CreatedAt:      s.now(),
 	})
 	if err != nil {
-		_ = s.storage.DeletePart(ctx, uploadID, partNumber)
+		_ = s.storage.DeletePart(ctx, artifact.Path)
 		logMeetingStoreError(ctx, "save_upload_part")
 		return domain.UploadPart{}, fmt.Errorf("save upload part: %w", err)
+	}
+	if !inserted {
+		_ = s.storage.DeletePart(ctx, artifact.Path)
 	}
 	logging.FromContext(ctx).Debug("upload part stored",
 		zap.String("component", "upload"),

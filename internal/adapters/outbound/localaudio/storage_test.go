@@ -48,27 +48,34 @@ func TestWritePartRejectsPathTraversal(t *testing.T) {
 	}
 }
 
-func TestWritePartReplacesSamePartAtomically(t *testing.T) {
+func TestWritePartKeepsArtifactsIndependent(t *testing.T) {
 	storage := newTestStorage(t)
+	var artifacts []ports.AudioArtifact
 	for _, content := range []string{"first", "other"} {
-		if _, err := storage.WritePart(context.Background(), 7, 3, strings.NewReader(content), 5); err != nil {
+		artifact, err := storage.WritePart(context.Background(), 7, 3, strings.NewReader(content), 5)
+		if err != nil {
 			t.Fatalf("WritePart(%q) error = %v", content, err)
 		}
+		artifacts = append(artifacts, artifact)
 	}
-	path := filepath.Join(storage.root, "uploads", "7", "parts", "3.part")
-	content, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("ReadFile() error = %v", err)
+	if artifacts[0].Path == artifacts[1].Path {
+		t.Fatal("WritePart() reused an artifact path")
 	}
-	if string(content) != "other" {
-		t.Errorf("stored content = %q, want other", content)
+	for i, want := range []string{"first", "other"} {
+		content, err := os.ReadFile(artifacts[i].Path)
+		if err != nil {
+			t.Fatalf("ReadFile() error = %v", err)
+		}
+		if string(content) != want {
+			t.Errorf("stored content = %q, want %q", content, want)
+		}
 	}
-	entries, err := os.ReadDir(filepath.Dir(path))
+	entries, err := os.ReadDir(filepath.Dir(artifacts[0].Path))
 	if err != nil {
 		t.Fatalf("ReadDir() error = %v", err)
 	}
-	if len(entries) != 1 {
-		t.Errorf("part directory contains %d files, want 1", len(entries))
+	if len(entries) != 2 {
+		t.Errorf("part directory contains %d files, want 2", len(entries))
 	}
 }
 
@@ -159,15 +166,54 @@ func (errorReader) Read([]byte) (int, error) {
 	return 0, errSource
 }
 
+func TestAssembleUsesConfirmedArtifactPaths(t *testing.T) {
+	storage := newTestStorage(t)
+	first, err := storage.WritePart(context.Background(), 7, 1, strings.NewReader("ab"), 2)
+	if err != nil {
+		t.Fatalf("WritePart() error = %v", err)
+	}
+	if _, err := storage.WritePart(context.Background(), 7, 1, strings.NewReader("XX"), 2); err != nil {
+		t.Fatalf("WritePart() unconfirmed error = %v", err)
+	}
+	second, err := storage.WritePart(context.Background(), 7, 2, strings.NewReader("cd"), 2)
+	if err != nil {
+		t.Fatalf("WritePart() error = %v", err)
+	}
+	checksum := sha256.Sum256([]byte("abcd"))
+	artifact, err := storage.Assemble(context.Background(), 7, 21, []string{first.Path, second.Path}, 4, checksum[:])
+	if err != nil {
+		t.Fatalf("Assemble() error = %v", err)
+	}
+	content, err := os.ReadFile(artifact.Path)
+	if err != nil {
+		t.Fatalf("ReadFile() error = %v", err)
+	}
+	if string(content) != "abcd" {
+		t.Errorf("assembled content = %q, want abcd", content)
+	}
+}
+
+func TestAssembleReportsMissingArtifact(t *testing.T) {
+	storage := newTestStorage(t)
+	path := filepath.Join(storage.root, "uploads", "7", "parts", "missing.part")
+	_, err := storage.Assemble(context.Background(), 7, 21, []string{path}, 4, make([]byte, sha256.Size))
+	if !errors.Is(err, domain.ErrSourceMissing) {
+		t.Fatalf("Assemble() error = %v, want ErrSourceMissing", err)
+	}
+}
+
 func TestAssembleRejectsFullChecksumMismatch(t *testing.T) {
 	storage := newTestStorage(t)
+	var paths []string
 	for partNumber, content := range []string{"ab", "cd"} {
-		if _, err := storage.WritePart(context.Background(), 7, partNumber+1, strings.NewReader(content), 2); err != nil {
+		artifact, err := storage.WritePart(context.Background(), 7, partNumber+1, strings.NewReader(content), 2)
+		if err != nil {
 			t.Fatalf("WritePart() error = %v", err)
 		}
+		paths = append(paths, artifact.Path)
 	}
 	wrongChecksum := bytes.Repeat([]byte{1}, sha256.Size)
-	_, err := storage.Assemble(context.Background(), 7, 21, 2, 4, wrongChecksum)
+	_, err := storage.Assemble(context.Background(), 7, 21, paths, 4, wrongChecksum)
 	if !errors.Is(err, domain.ErrChecksumMismatch) {
 		t.Fatalf("Assemble() error = %v, want ErrChecksumMismatch", err)
 	}
