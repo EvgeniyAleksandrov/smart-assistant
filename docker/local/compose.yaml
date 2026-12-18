@@ -1,0 +1,55 @@
+name: smart-assistant-local
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: assistant
+      POSTGRES_USER: assistant
+      POSTGRES_PASSWORD: assistant-local-password
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+      start_period: 5s
+    networks:
+      - local-private
+
+  whispercpp:
+    build:
+      context: ../whispercpp
+    platform: linux/amd64
+    user: "65532:65532"
+    init: true
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - whispercpp-models:/models
+    networks:
+      - local-private
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 10m
+
+volumes:
+  postgres-data:
+  whispercpp-models:
+
+networks:
+  local-private:
+    driver: bridge

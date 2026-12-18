@@ -1,0 +1,12 @@
+DROP TABLE provider_states;
+DROP TABLE summary_parts;
+DROP TABLE summaries;
+DROP TABLE transcriptions;
+DROP TABLE processing_jobs;
+DROP TABLE audio_assets;
+DROP TABLE meetings;
+DROP TABLE upload_parts;
+DROP TABLE upload_sessions;
+DROP TABLE sessions;
+DROP TABLE user_credentials;
+DROP TABLE users;
