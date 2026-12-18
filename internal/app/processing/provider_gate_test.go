@@ -12,6 +12,106 @@ import (
 	"github.com/EvgeniyAleksandrov/smart-assistant/internal/domain"
 )
 
+func TestProviderGatePauseUpdateRules(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+	t.Run("shorter active pause does not replace longer pause", func(t *testing.T) {
+		store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
+		gate := NewProviderGate(store, func() time.Time { return now })
+		blockedUntil := now.Add(time.Minute)
+		if err := gate.Block(context.Background(), "speech", blockedUntil, "rate_limited"); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.Block(context.Background(), "speech", now.Add(time.Second), "unavailable"); err != nil {
+			t.Fatal(err)
+		}
+
+		state := store.states["speech"]
+		if state.BlockedUntil == nil || !state.BlockedUntil.Equal(blockedUntil) {
+			t.Errorf("blocked until = %v, want %v", state.BlockedUntil, blockedUntil)
+		}
+		if state.ReasonCode == nil || *state.ReasonCode != "rate_limited" {
+			t.Errorf("reason code = %v, want rate_limited", state.ReasonCode)
+		}
+	})
+
+	t.Run("longer active pause extends pause", func(t *testing.T) {
+		store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
+		gate := NewProviderGate(store, func() time.Time { return now })
+		if err := gate.Block(context.Background(), "speech", now.Add(time.Second), "unavailable"); err != nil {
+			t.Fatal(err)
+		}
+		blockedUntil := now.Add(time.Minute)
+		if err := gate.Block(context.Background(), "speech", blockedUntil, "rate_limited"); err != nil {
+			t.Fatal(err)
+		}
+
+		state := store.states["speech"]
+		if state.BlockedUntil == nil || !state.BlockedUntil.Equal(blockedUntil) {
+			t.Errorf("blocked until = %v, want %v", state.BlockedUntil, blockedUntil)
+		}
+		if state.ReasonCode == nil || *state.ReasonCode != "rate_limited" {
+			t.Errorf("reason code = %v, want rate_limited", state.ReasonCode)
+		}
+	})
+
+	t.Run("clear preserves active pause", func(t *testing.T) {
+		store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
+		gate := NewProviderGate(store, func() time.Time { return now })
+		blockedUntil := now.Add(time.Minute)
+		if err := gate.Block(context.Background(), "speech", blockedUntil, "rate_limited"); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.Clear(context.Background(), "speech"); err != nil {
+			t.Fatal(err)
+		}
+
+		state := store.states["speech"]
+		if state.BlockedUntil == nil || !state.BlockedUntil.Equal(blockedUntil) {
+			t.Errorf("blocked until = %v, want %v", state.BlockedUntil, blockedUntil)
+		}
+		if state.ReasonCode == nil || *state.ReasonCode != "rate_limited" {
+			t.Errorf("reason code = %v, want rate_limited", state.ReasonCode)
+		}
+	})
+
+	t.Run("new block replaces expired pause", func(t *testing.T) {
+		store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
+		gate := NewProviderGate(store, func() time.Time { return now })
+		if err := gate.Block(context.Background(), "speech", now.Add(-time.Minute), "unavailable"); err != nil {
+			t.Fatal(err)
+		}
+		blockedUntil := now.Add(time.Minute)
+		if err := gate.Block(context.Background(), "speech", blockedUntil, "rate_limited"); err != nil {
+			t.Fatal(err)
+		}
+
+		state := store.states["speech"]
+		if state.BlockedUntil == nil || !state.BlockedUntil.Equal(blockedUntil) {
+			t.Errorf("blocked until = %v, want %v", state.BlockedUntil, blockedUntil)
+		}
+		if state.ReasonCode == nil || *state.ReasonCode != "rate_limited" {
+			t.Errorf("reason code = %v, want rate_limited", state.ReasonCode)
+		}
+	})
+
+	t.Run("clear removes expired pause", func(t *testing.T) {
+		store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
+		gate := NewProviderGate(store, func() time.Time { return now })
+		if err := gate.Block(context.Background(), "speech", now.Add(-time.Minute), "rate_limited"); err != nil {
+			t.Fatal(err)
+		}
+		if err := gate.Clear(context.Background(), "speech"); err != nil {
+			t.Fatal(err)
+		}
+
+		state := store.states["speech"]
+		if state.BlockedUntil != nil || state.ReasonCode != nil {
+			t.Errorf("state after clear = %+v, want no pause", state)
+		}
+	})
+}
+
 func TestProviderGateConcurrencyAndRetryAfter(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
@@ -89,6 +189,10 @@ func (s *memoryProviderStore) ProviderState(_ context.Context, provider string) 
 func (s *memoryProviderStore) BlockProvider(_ context.Context, provider string, until time.Time, reason string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	state := s.states[provider]
+	if state.BlockedUntil != nil && state.BlockedUntil.After(now) && !until.After(*state.BlockedUntil) {
+		return nil
+	}
 	s.states[provider] = domain.ProviderState{Provider: provider, BlockedUntil: &until, ReasonCode: &reason, UpdatedAt: now}
 	return nil
 }
@@ -96,6 +200,10 @@ func (s *memoryProviderStore) BlockProvider(_ context.Context, provider string, 
 func (s *memoryProviderStore) ClearProvider(_ context.Context, provider string, now time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	state := s.states[provider]
+	if state.BlockedUntil != nil && state.BlockedUntil.After(now) {
+		return nil
+	}
 	s.states[provider] = domain.ProviderState{Provider: provider, UpdatedAt: now}
 	return nil
 }

@@ -39,7 +39,10 @@ func (s *ProviderStore) BlockProvider(ctx context.Context, provider string, unti
 		`INSERT INTO provider_states (provider, blocked_until, reason_code, updated_at)
 		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (provider) DO UPDATE SET blocked_until = EXCLUDED.blocked_until,
-			reason_code = EXCLUDED.reason_code, updated_at = EXCLUDED.updated_at`,
+			reason_code = EXCLUDED.reason_code, updated_at = EXCLUDED.updated_at
+			WHERE provider_states.blocked_until IS NULL
+				OR provider_states.blocked_until <= EXCLUDED.updated_at
+				OR EXCLUDED.blocked_until > provider_states.blocked_until`,
 		provider,
 		until,
 		reason,
@@ -55,7 +58,9 @@ func (s *ProviderStore) ClearProvider(ctx context.Context, provider string, now 
 	_, err := s.pool.Exec(ctx,
 		`INSERT INTO provider_states (provider, blocked_until, reason_code, updated_at)
 		VALUES ($1, NULL, NULL, $2)
-		ON CONFLICT (provider) DO UPDATE SET blocked_until = NULL, reason_code = NULL, updated_at = EXCLUDED.updated_at`,
+		ON CONFLICT (provider) DO UPDATE SET blocked_until = NULL, reason_code = NULL, updated_at = EXCLUDED.updated_at
+			WHERE provider_states.blocked_until IS NULL
+				OR provider_states.blocked_until <= EXCLUDED.updated_at`,
 		provider,
 		now,
 	)

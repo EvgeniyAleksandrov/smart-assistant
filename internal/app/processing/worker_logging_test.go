@@ -40,10 +40,13 @@ func TestProviderGateLogsTechnicalEventsAtDebugLevel(t *testing.T) {
 	core, entries := observer.New(zap.DebugLevel)
 	ctx := logging.WithLogger(context.Background(), zap.New(core))
 	store := &memoryProviderStore{states: make(map[string]domain.ProviderState)}
-	gate := NewProviderGate(store, time.Now)
-	if err := gate.Block(ctx, "speech", time.Now().Add(time.Minute), "rate_limited"); err != nil {
+	now := time.Now()
+	gate := NewProviderGate(store, func() time.Time { return now })
+	blockedUntil := now.Add(time.Minute)
+	if err := gate.Block(ctx, "speech", blockedUntil, "rate_limited"); err != nil {
 		t.Fatal(err)
 	}
+	now = blockedUntil
 	if err := gate.Clear(ctx, "speech"); err != nil {
 		t.Fatal(err)
 	}
